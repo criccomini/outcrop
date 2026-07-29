@@ -892,6 +892,8 @@ async fn collect_seed_garbage(
             compactions_options: dir_opts(Duration::from_secs(300)),
             detach_options: None,
             metric_level: None,
+            boundary_files_enabled: true,
+            object_store_max_retries: None,
         })
         .await?;
     Ok(())
