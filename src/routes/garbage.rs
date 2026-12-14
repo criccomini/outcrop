@@ -1,7 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::Arc;
 
-use axum::extract::State;
 use axum::Json;
 use chrono::{DateTime, Utc};
 use slatedb::manifest::VersionedManifest;
@@ -10,6 +8,7 @@ use ulid::Ulid;
 use crate::dto::{GarbageDto, GcEventsDto};
 use crate::error::ApiError;
 use crate::garbage::{compute_garbage, CheckpointPin, GarbageInputs, ManifestRefs};
+use crate::routes::DbState;
 use crate::state::AppState;
 
 /// Compacted-SST ULIDs referenced by a manifest's root tree and segments,
@@ -51,10 +50,7 @@ fn newest_l0_dt(m: &VersionedManifest) -> DateTime<Utc> {
 /// file (in-flight outputs land before the manifest references them; a
 /// missing/empty file disables compaction-state-based deletion entirely),
 /// capped by the newest-L0 barrier.
-async fn gc_cutoff(
-    state: &Arc<AppState>,
-    m: &VersionedManifest,
-) -> Result<DateTime<Utc>, ApiError> {
+async fn gc_cutoff(state: &AppState, m: &VersionedManifest) -> Result<DateTime<Utc>, ApiError> {
     let compactor = state.compactor_state_dto().await?;
     let watermark = compactor
         .compactions
@@ -78,9 +74,7 @@ async fn gc_cutoff(
     (status = 200, description = "Deletions observed by diffing consecutive listings (per-process, in-memory)", body = GcEventsDto),
     (status = 404, description = "Unknown database or missing resource", body = crate::dto::ErrorDto),
 ))]
-pub async fn gc_events(
-    State(state): State<Arc<AppState>>,
-) -> Result<Json<GcEventsDto>, ApiError> {
+pub async fn gc_events(DbState(state): DbState) -> Result<Json<GcEventsDto>, ApiError> {
     state.compacted_entries().await?;
     state.wal_entries().await?;
     state.manifest_entries().await?;
@@ -95,14 +89,8 @@ pub async fn gc_events(
     (status = 200, description = "Space-amplification report: live / pinned / reclaimable per object class", body = GarbageDto),
     (status = 404, description = "Unknown database or missing resource", body = crate::dto::ErrorDto),
 ))]
-pub async fn garbage(State(state): State<Arc<AppState>>) -> Result<Json<GarbageDto>, ApiError> {
-    let manifest = state.latest_manifest().await?;
-    let Some(m) = manifest.as_ref() else {
-        return Err(ApiError::NotFound(format!(
-            "no manifest found at '{}'",
-            state.db_path
-        )));
-    };
+pub async fn garbage(DbState(state): DbState) -> Result<Json<GarbageDto>, ApiError> {
+    let m = state.require_manifest(None).await?;
 
     let now = chrono::Utc::now();
     let mut live_checkpoint_count = 0;
@@ -135,13 +123,13 @@ pub async fn garbage(State(state): State<Arc<AppState>>) -> Result<Json<GarbageD
         }
     }
 
-    let gc_cutoff = gc_cutoff(&state, m).await?;
+    let gc_cutoff = gc_cutoff(&state, &m).await?;
     let compacted_listing = state.compacted_entries().await?;
     let wal_listing = state.wal_entries().await?;
     let manifest_listing = state.manifest_entries().await?;
 
     Ok(Json(compute_garbage(&GarbageInputs {
-        latest: manifest_refs(m),
+        latest: manifest_refs(&m),
         pinned,
         pinned_checkpoints,
         live_checkpoint_count,

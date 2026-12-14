@@ -2,6 +2,7 @@ mod assets;
 mod cache;
 mod config;
 mod convert;
+#[cfg(feature = "demo")]
 mod demo;
 mod diff;
 mod discovery;
@@ -25,9 +26,10 @@ use tower_http::cors::{Any, CorsLayer};
 use tower_http::trace::TraceLayer;
 use tracing::{info, warn};
 
+use crate::config::Store;
 use crate::discovery::ScanLimits;
 use crate::error::ApiError;
-use crate::registry::{Registry, Store};
+use crate::registry::Registry;
 
 /// Read-only web dashboard for SlateDB.
 ///
@@ -56,6 +58,9 @@ struct Cli {
 enum Command {
     /// Serve the dashboard: UI + API (default), --api-only, or --ui-only
     Serve(ServeArgs),
+    /// Print the OpenAPI document as JSON and exit
+    Openapi,
+    #[cfg(feature = "demo")]
     /// Seed local demo DBs if missing, then simulate live traffic against
     /// them until Ctrl-C
     Traffic(demo::TrafficArgs),
@@ -128,6 +133,11 @@ fn runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Some(Command::Openapi) => {
+            serde_json::to_writer(std::io::stdout().lock(), &routes::openapi::document())?;
+            Ok(())
+        }
+        #[cfg(feature = "demo")]
         // Surface slatedb's internal logs (flush/close/GC progress); raise
         // with e.g. RUST_LOG=slatedb=debug when diagnosing.
         Some(Command::Traffic(args)) => {
@@ -156,21 +166,11 @@ fn build_stores(args: &ServeArgs) -> anyhow::Result<Vec<Store>> {
     if let Some(path) = &args.config {
         let text = std::fs::read_to_string(path)
             .map_err(|e| anyhow::anyhow!("reading config '{path}': {e}"))?;
-        let stores = config::build_stores(&text)?;
-        Ok(stores
-            .into_iter()
-            .map(|b| Store {
-                name: b.name,
-                provider: b.provider,
-                object_store: b.object_store,
-                roots: b.roots,
-            })
-            .collect())
+        config::build_stores(&text)
     } else {
         let object_store = slatedb::admin::load_object_store_from_env(None)
             .map_err(|e| anyhow::anyhow!("failed to load object store from env: {e}"))?;
-        let provider =
-            std::env::var("CLOUD_PROVIDER").unwrap_or_else(|_| "unknown".to_string());
+        let provider = std::env::var("CLOUD_PROVIDER").unwrap_or_else(|_| "unknown".to_string());
         let roots = if args.root.is_empty() {
             vec![String::new()]
         } else {
@@ -236,15 +236,16 @@ async fn serve(args: ServeArgs, stores: Vec<Store>) -> anyhow::Result<()> {
         ));
 
         // Startup scan: informational only — DBs may appear later.
-        match registry.scan(false).await {
-            Ok((_, dbs)) if dbs.is_empty() => {
-                warn!("no SlateDBs discovered — are the roots right? (rescans every {}s)", args.scan_ttl_secs)
-            }
-            Ok((_, dbs)) => {
-                let ids: Vec<&str> = dbs.iter().map(|d| d.id.as_str()).collect();
-                info!("discovered {} database(s): {}", dbs.len(), ids.join(", "))
-            }
-            Err(e) => warn!("initial discovery failed: {e}"),
+        let scan = registry.scan(false).await;
+        let dbs = &scan.listing.dbs;
+        if dbs.is_empty() {
+            warn!(
+                "no SlateDBs discovered — are the roots right? (rescans every {}s)",
+                args.scan_ttl_secs
+            );
+        } else {
+            let ids: Vec<&str> = dbs.iter().map(|d| d.id.as_str()).collect();
+            info!("discovered {} database(s): {}", dbs.len(), ids.join(", "));
         }
 
         let mut app = routes::root_router(registry);

@@ -1,17 +1,15 @@
-use std::sync::Arc;
-
-use axum::extract::{Query, State};
+use axum::extract::Query;
 use axum::Json;
 use serde::Deserialize;
 use slatedb::manifest::{SortedRun, SsTableView, VersionedManifest};
 use ulid::Ulid;
 
 use crate::dto::{
-    SearchCheckpointHitDto, SearchCompactionHitDto, SearchDto, SearchManifestHitDto,
+    SearchCheckpointHitDto, SearchCompactionHitDto, SearchDto, SearchManifestHitDto, SearchRole,
     SearchSstObjectDto,
 };
 use crate::error::ApiError;
-use crate::state::AppState;
+use crate::routes::DbState;
 
 /// Newest manifests scanned per search; each cold manifest is one GET
 /// (warmed via the immutable LRU afterwards).
@@ -79,7 +77,7 @@ fn manifest_places(m: &VersionedManifest, ulid: &Ulid) -> Vec<String> {
     (status = 404, description = "Unknown database or missing resource", body = crate::dto::ErrorDto),
 ))]
 pub async fn search(
-    State(state): State<Arc<AppState>>,
+    DbState(state): DbState,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<SearchDto>, ApiError> {
     let query = params.q.trim().to_string();
@@ -103,12 +101,9 @@ pub async fn search(
 
     if let Some(ulid) = ulid {
         // The object itself.
-        if let Some(entry) = state
-            .compacted_entries()
-            .await?
-            .iter()
-            .find(|e| e.ulid == ulid)
-        {
+        let compacted = state.compacted_entries().await?;
+        if let Ok(index) = compacted.binary_search_by_key(&ulid, |e| e.id) {
+            let entry = &compacted[index];
             out.sst_object = Some(SearchSstObjectDto {
                 location: format!("{}/compacted/{ulid}.sst", state.db_path),
                 size_bytes: entry.size_bytes,
@@ -137,43 +132,41 @@ pub async fn search(
         }
 
         // Compactor jobs, newest version first; one hit per (job, role).
-        if let Some(latest) = state.admin.read_compactions(None).await? {
-            let end = latest.id();
-            let start = end.saturating_sub(COMPACTIONS_SCAN_LIMIT - 1);
-            let versions = state.admin.list_compactions(start..=end).await?;
-            for vc in versions.iter().rev() {
-                for c in vc.recent_compactions() {
-                    let mut push = |role: &'static str| {
-                        if !out
-                            .compactions
-                            .iter()
-                            .any(|h| h.job_id == c.id().to_string() && h.role == role)
-                        {
-                            out.compactions.push(SearchCompactionHitDto {
-                                version: vc.id(),
-                                job_id: c.id().to_string(),
-                                role,
-                            });
-                        }
-                    };
-                    if c.id() == ulid {
-                        push("job");
-                    }
-                    if c.output_ssts()
+        let ulid = ulid.to_string();
+        for vc in state
+            .compactions(None, None, COMPACTIONS_SCAN_LIMIT)
+            .await?
+        {
+            for c in &vc.compactions {
+                let mut push = |role| {
+                    if !out
+                        .compactions
                         .iter()
-                        .chain(c.subcompactions().iter().flat_map(|s| s.output_ssts()))
-                        .any(|h| h.id.value() == ulid)
+                        .any(|h| h.job_id == c.id && h.role == role)
                     {
-                        push("output");
+                        out.compactions.push(SearchCompactionHitDto {
+                            version: vc.id,
+                            job_id: c.id.clone(),
+                            role,
+                        });
                     }
+                };
+                if c.id == ulid {
+                    push(SearchRole::Job);
+                }
+                if c.output_ssts
+                    .iter()
+                    .chain(c.subcompactions.iter().flat_map(|s| &s.output_ssts))
+                    .any(|h| h.ulid == ulid)
+                {
+                    push(SearchRole::Output);
                 }
             }
         }
     }
 
     if let Some(uuid) = uuid {
-        let manifest = state.latest_manifest().await?;
-        if let Some(m) = manifest.as_ref() {
+        if let Some(m) = state.latest_manifest().await? {
             for c in m.checkpoints() {
                 if c.id == uuid {
                     out.checkpoints.push(SearchCheckpointHitDto {
@@ -195,6 +188,7 @@ mod tests {
     use slatedb::admin::AdminBuilder;
     use slatedb::config::{FlushOptions, FlushType};
     use slatedb::object_store::memory::InMemory;
+    use std::sync::Arc;
 
     #[tokio::test]
     async fn repeated_physical_sst_has_one_hit_per_location() {

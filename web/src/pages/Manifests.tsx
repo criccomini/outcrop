@@ -1,37 +1,22 @@
-import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
-import { useDbPath, useManifests } from '../api/client'
+import { Link } from 'react-router-dom'
+import { useManifests } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import { HelpTip } from '../components/HelpTip'
 import { Panel } from '../components/Panel'
+import { useVersionPicker } from '../components/VersionPicker'
 import { QueryGate } from '../components/QueryGate'
 import { formatBytes, formatRelative } from '../lib/format'
 
 export default function Manifests() {
   const query = useManifests()
-  const navigate = useNavigate()
   const dbPath = useDbPath()
-  // In pick order, capped at two: a third pick replaces the oldest one.
-  const [picked, setPicked] = useState<number[]>([])
-  // The diff itself is always oldest → newest.
-  const [a, b] = [...picked].sort((x, y) => x - y)
-
-  function toggle(id: number) {
-    setPicked((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev.slice(-1), id],
-    )
-  }
+  const { checkbox, diffButton } = useVersionPicker('manifests')
 
   return (
     <div>
       <div className="flex items-center justify-between">
         <h1 className="text-3xl">Manifests</h1>
-        <button
-          disabled={picked.length !== 2}
-          onClick={() => navigate(dbPath(`/manifests/diff?a=${a}&b=${b}`))}
-          className="rounded-md bg-accent px-4 py-1.5 text-sm font-medium text-white transition-colors hover:bg-accent-high disabled:cursor-not-allowed disabled:bg-ink-6"
-        >
-          Diff {picked.length === 2 ? `#${a} → #${b}` : 'two versions'}
-        </button>
+        {diffButton}
       </div>
       <div className="mt-6">
         <QueryGate query={query}>
@@ -66,12 +51,7 @@ export default function Manifests() {
                       className="border-t border-ink-7/50 hover:bg-surface-2"
                     >
                       <td className="py-1.5 pr-2">
-                        <input
-                          type="checkbox"
-                          checked={picked.includes(m.id)}
-                          onChange={() => toggle(m.id)}
-                          className="accent-[#b26844]"
-                        />
+                        {checkbox(m.id)}
                       </td>
                       <td className="py-1.5 pr-4">
                         <Link

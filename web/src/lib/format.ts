@@ -17,20 +17,17 @@ export function formatTime(iso: string | undefined): string {
   return d.toLocaleString()
 }
 
-export function formatRelative(iso: string | undefined): string {
-  if (!iso) return '—'
-  const ms = Date.now() - new Date(iso).getTime()
-  const future = ms < 0
-  const abs = Math.abs(ms)
-  const s = Math.round(abs / 1000)
-  let text: string
-  if (s < 60) text = `${s}s`
-  else if (s < 3600) text = `${Math.round(s / 60)}m`
-  else if (s < 86400) text = `${Math.round(s / 3600)}h`
-  else text = `${Math.round(s / 86400)}d`
-  return future ? `in ${text}` : `${text} ago`
+export function formatDuration(ms: number): string {
+  const s = Math.round(Math.abs(ms) / 1000)
+  if (s < 60) return `${s}s`
+  if (s < 3600) return `${Math.round(s / 60)}m`
+  if (s < 86400) return `${Math.round(s / 3600)}h`
+  return `${Math.round(s / 86400)}d`
 }
 
-export function formatCount(n: number): string {
-  return n.toLocaleString()
+export function formatRelative(iso: string | undefined): string {
+  if (!iso) return '—'
+  const ms = Date.now() - Date.parse(iso)
+  const text = formatDuration(ms)
+  return ms < 0 ? `in ${text}` : `${text} ago`
 }

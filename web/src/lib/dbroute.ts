@@ -1,12 +1,8 @@
-/**
- * URLs are /db/{store}/{db-path…}/{page} where the DB path may itself
- * contain slashes, so the page is recognized from the tail: the last
- * segment when it's a known page name, `manifests/<id>` or
- * `manifests/diff` for those two, otherwise the whole splat is the DB
- * path (overview). A DB whose final path segment collides with a page
- * name is ambiguous and loses — acceptable for object-store layouts.
- */
-export const DB_PAGES = [
+import { createContext, useContext } from 'react'
+
+// DB paths can contain slashes. Only known pages at the end of the path
+// are reserved, so a DB name ending in one of them is ambiguous.
+const DB_PAGES = [
   'alerts',
   'activity',
   'lsm',
@@ -25,11 +21,11 @@ export interface DbRoute {
    * or '{manifests|compactions}/id' for the two-level pages.
    */
   page: string
-  /** The id when page ends in '/id'. */
+  /** A manifest or compactions version, or a compaction job ULID. */
   arg?: string
 }
 
-export function splitDbSplat(splat: string): DbRoute {
+function splitDbSplat(splat: string): DbRoute {
   const segs = splat.split('/').filter(Boolean)
   // compactions/job/<ulid>
   if (
@@ -59,4 +55,32 @@ export function splitDbSplat(splat: string): DbRoute {
     return { path: segs.slice(0, -1).join('/'), page: last }
   }
   return { path: segs.join('/'), page: '' }
+}
+
+export function parseDbRoute(store?: string, splat = '') {
+  const route = splitDbSplat(splat)
+  return {
+    ...route,
+    dbId: store && route.path ? `${store}:${route.path}` : null,
+    // Versions, jobs and diffs are DB-specific. Switch to the corresponding list.
+    switchPath: route.page ? `/${route.page.split('/')[0]}` : '',
+  }
+}
+
+export const DbIdContext = createContext('')
+
+/** Fleet rows supply their own DB. Other queries use the current page's DB. */
+export function useDbId(explicit?: string): string {
+  const current = useContext(DbIdContext)
+  return explicit ?? current
+}
+
+export function dbUrl(id: string, page = ''): string {
+  const path = id.replace(':', '/').split('/').map(encodeURIComponent).join('/')
+  return `/db/${path}${page}`
+}
+
+export function useDbPath(): (page: string) => string {
+  const db = useDbId()
+  return (page) => dbUrl(db, page)
 }

@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Query, State};
+use axum::extract::Query;
 use axum::Json;
 use serde::Deserialize;
 
@@ -8,7 +8,7 @@ use crate::convert;
 use crate::diff::{diff_manifests, summarize_diff};
 use crate::dto::{ActivityDto, ManifestDto};
 use crate::error::ApiError;
-use crate::state::AppState;
+use crate::routes::DbState;
 
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
@@ -20,28 +20,21 @@ pub struct ListParams {
 /// against its predecessor. Transitions are immutable, so each (a, b) pair
 /// is computed once and served from the LRU after that — a steady-state
 /// poll only pays for pairs that appeared since the last one.
-#[utoipa::path(get, path = "/api/dbs/{db}/activity", tag = "activity", params(crate::routes::DbPathParam, ListParams), responses(
+#[utoipa::path(get, path = "/api/dbs/{db}/activity", operation_id = "list_activity", tag = "activity", params(crate::routes::DbPathParam, ListParams), responses(
     (status = 200, description = "Recent manifest transitions, newest first", body = Vec<ActivityDto>),
     (status = 404, description = "Unknown database or missing resource", body = crate::dto::ErrorDto),
 ))]
 pub async fn list(
-    State(state): State<Arc<AppState>>,
+    DbState(state): DbState,
     Query(params): Query<ListParams>,
-) -> Result<Json<Vec<ActivityDto>>, ApiError> {
+) -> Result<Json<Vec<Arc<ActivityDto>>>, ApiError> {
     // The cap must stay below the manifest LRU (256) so a cold fetch still
     // warms instead of thrashing it.
-    let limit = params.limit.unwrap_or(20).min(200).max(1);
+    let limit = params.limit.unwrap_or(20).clamp(1, 200);
     let entries = state.manifest_entries().await?;
 
     // The newest `limit` transitions need `limit + 1` manifests.
-    let tail: Vec<_> = entries
-        .iter()
-        .rev()
-        .take(limit + 1)
-        .rev()
-        .cloned()
-        .collect();
-
+    let tail = &entries[entries.len().saturating_sub(limit + 1)..];
     let mut out = Vec::new();
     // On a cache miss both manifests convert; the carry reuses pair i's
     // `b` conversion as pair i+1's `a` during cold stretches.
@@ -49,7 +42,7 @@ pub async fn list(
     for i in 1..tail.len() {
         let key = (tail[i - 1].id, tail[i].id);
         if let Some(cached) = state.activity_cache.get(&key) {
-            out.push(ActivityDto::clone(&cached));
+            out.push(cached);
             carry = None;
             continue;
         }
@@ -69,13 +62,13 @@ pub async fn list(
             carry = None;
             continue;
         };
-        let dto = ActivityDto {
+        let dto = Arc::new(ActivityDto {
             a: key.0,
             b: key.1,
             at: tail[i].last_modified,
             diff: summarize_diff(&diff_manifests(&a, &b)),
-        };
-        state.activity_cache.put(key, Arc::new(dto.clone()));
+        });
+        state.activity_cache.put(key, dto.clone());
         out.push(dto);
         carry = Some((key.1, b));
     }

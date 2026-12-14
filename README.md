@@ -60,7 +60,8 @@ from source (see Development).
 Everything is one binary, and DBs are **auto-discovered**: the dashboard
 walks the configured object store(s) and detects a SlateDB wherever a
 prefix has a `manifest/` directory with manifest files in it. The fleet
-page lists every discovered DB; each DB gets its own URLs under `/db/{id}`.
+page lists every discovered DB. Dashboard URLs use `/db/{store}/{path}`,
+for example `/db/default/teams/a/demo`.
 
 ```sh
 # Single store from ambient env vars (exactly like slatedb-cli); scans the
@@ -90,7 +91,7 @@ fall through to the ambient env):
 ```toml
 [[stores]]
 name = "local"
-provider = "local"            # local | memory | aws | azure
+provider = "local"            # local | memory | aws | azure | gcp
 local_path = "/data/store"
 roots = [""]                  # prefixes to scan (default: the store root)
 
@@ -129,19 +130,34 @@ Everything the UI shows comes from a JSON API you can use directly:
   `/api/dbs/{db}/…` where `{db}` is the id `{store}:{path}` as a single
   path segment (percent-encode any slashes in the path).
 - `GET /api/openapi.json`: OpenAPI 3.1 document covering every endpoint
-  and schema. Generate typed clients with any OpenAPI generator, e.g.
-  `npx openapi-typescript http://127.0.0.1:8333/api/openapi.json`.
+  and schema. Run `outcrop openapi` to print the same JSON offline.
 - `GET /api/docs`: interactive API reference rendering that spec (the
   viewer script loads from a CDN; the spec itself is self-contained).
 - `GET /metrics`: Prometheus exposition for every discovered DB (sizes,
   SST counts, WAL window, epochs, manifest freshness), root-level by
-  convention.
+  convention. `outcrop_scan_up` is 0 if any root failed discovery. The
+  dashboard keeps the last known DBs for that root until a successful scan.
 
 Errors are JSON `{"error": "..."}` with conventional status codes. List
 endpoints cap their `limit` parameters server-side because every item can
 cost an object-store request.
 
+### Updating existing clients
+
+- For a full tree, replace `/api/dbs/{db}/lsm` with
+  `/api/dbs/{db}/manifests/latest` or `/api/dbs/{db}/manifests/{id}`.
+  Read the manifest version from `id`. The bounded `/lsm/summary` and
+  `/lsm/level` endpoints are unchanged.
+- SST views and compaction outputs now expose the file identifier as
+  `ulid` in place of `sst_id.ulid`. A view still has its own `view_id`.
+- For split deployments, upgrade the UI and API together. Update old
+  `/db/store:path` bookmarks to `/db/store/path`.
+
 ## Demo
+
+The default `demo` Cargo feature includes the `traffic` command. To build a
+dashboard without the demo writer, add `--no-default-features` to the
+release build below.
 
 ```sh
 # Seed three demo DBs into ./demo-data if missing, then simulate live
@@ -177,14 +193,21 @@ keeps SlateDB's default 15-minute compactor checkpoint lifetime.
 
 ## Development
 
+Use stable Rust and Node.js 22.13 or newer. The generated TypeScript
+response types are checked in so the web build runs independently.
+After editing the Rust API schemas, run `npm run generate --prefix web`
+and include the updated types. CI checks that they match the API.
+
 ```sh
+npm ci --prefix web
+npm test --prefix web
 npm run dev --prefix web    # Vite dev server on :5173, proxies /api to :8333
 npx tsc --noEmit            # typecheck the frontend (run inside web/)
 cargo test                  # backend unit tests
+cargo test --no-default-features  # dashboard without the demo writer
 ./scripts/smoke.sh          # curl every endpoint against a running server
 
-# Release binary with the frontend embedded (single-file deploy);
-# needs Rust (stable) and Node 18+:
+# Release binary with the frontend embedded (single-file deploy)
 npm run build --prefix web && cargo build --release
 ```
 

@@ -17,8 +17,7 @@ use std::collections::{HashMap, HashSet};
 use chrono::{DateTime, Utc};
 use ulid::Ulid;
 
-use crate::dto::{GarbageCategoryDto, GarbageDto, GarbagePinnerDto};
-use crate::state::{CompactedEntry, ManifestEntry, WalEntry};
+use crate::dto::{GarbageCategoryDto, GarbageDto, GarbagePinnerDto, ObjectEntry};
 
 /// The references one manifest version holds: compacted-SST ULIDs across the
 /// root tree and all segments, plus the WAL window it needs for replay.
@@ -54,9 +53,9 @@ pub struct GarbageInputs<'a> {
     pub expired_checkpoint_count: usize,
     /// Unexpired checkpoints whose manifest no longer exists.
     pub dangling_checkpoint_count: usize,
-    pub compacted_listing: &'a [CompactedEntry],
-    pub wal_listing: &'a [WalEntry],
-    pub manifest_listing: &'a [ManifestEntry],
+    pub compacted_listing: &'a [ObjectEntry<Ulid>],
+    pub wal_listing: &'a [ObjectEntry<u64>],
+    pub manifest_listing: &'a [ObjectEntry<u64>],
     /// Compacted SSTs whose ULID timestamp is at/after this instant are
     /// never deleted by the GC even when unreferenced — they may be
     /// in-flight compaction outputs or fresh L0s not yet in a manifest.
@@ -71,36 +70,31 @@ enum Class {
     Reclaimable,
 }
 
-#[derive(Default)]
-struct CategoryAcc {
-    dto: GarbageCategoryDto,
-}
-
-impl CategoryAcc {
+impl GarbageCategoryDto {
     fn add(&mut self, class: Class, bytes: u64) {
-        self.dto.stored_count += 1;
-        self.dto.stored_bytes += bytes;
+        self.stored_count += 1;
+        self.stored_bytes += bytes;
         match class {
             Class::Live => {
-                self.dto.live_count += 1;
-                self.dto.live_bytes += bytes;
+                self.live_count += 1;
+                self.live_bytes += bytes;
             }
             Class::Pinned => {
-                self.dto.pinned_count += 1;
-                self.dto.pinned_bytes += bytes;
+                self.pinned_count += 1;
+                self.pinned_bytes += bytes;
             }
             Class::Reclaimable => {
-                self.dto.reclaimable_count += 1;
-                self.dto.reclaimable_bytes += bytes;
+                self.reclaimable_count += 1;
+                self.reclaimable_bytes += bytes;
             }
         }
     }
 }
 
 pub fn compute_garbage(inputs: &GarbageInputs) -> GarbageDto {
-    let mut compacted = CategoryAcc::default();
-    let mut wal = CategoryAcc::default();
-    let mut manifests = CategoryAcc::default();
+    let mut compacted = GarbageCategoryDto::default();
+    let mut wal = GarbageCategoryDto::default();
+    let mut manifests = GarbageCategoryDto::default();
     let mut oldest_reclaimable_at: Option<DateTime<Utc>> = None;
 
     let note_reclaimable = |oldest: &mut Option<DateTime<Utc>>, at: DateTime<Utc>| {
@@ -110,11 +104,15 @@ pub fn compute_garbage(inputs: &GarbageInputs) -> GarbageDto {
     };
 
     for entry in inputs.compacted_listing {
-        let class = if inputs.latest.compacted.contains(&entry.ulid) {
+        let class = if inputs.latest.compacted.contains(&entry.id) {
             Class::Live
-        } else if inputs.pinned.iter().any(|m| m.compacted.contains(&entry.ulid)) {
+        } else if inputs
+            .pinned
+            .iter()
+            .any(|m| m.compacted.contains(&entry.id))
+        {
             Class::Pinned
-        } else if DateTime::<Utc>::from(entry.ulid.datetime()) >= inputs.gc_cutoff {
+        } else if DateTime::<Utc>::from(entry.id.datetime()) >= inputs.gc_cutoff {
             // Unreferenced but inside the GC's no-delete window: almost
             // certainly an in-flight compaction output or a fresh L0 the
             // manifest hasn't caught up with. Live, not garbage.
@@ -163,10 +161,9 @@ pub fn compute_garbage(inputs: &GarbageInputs) -> GarbageDto {
     let compacted_sizes: HashMap<Ulid, u64> = inputs
         .compacted_listing
         .iter()
-        .map(|e| (e.ulid, e.size_bytes))
+        .map(|e| (e.id, e.size_bytes))
         .collect();
-    let refs_by_id: HashMap<u64, &ManifestRefs> =
-        inputs.pinned.iter().map(|m| (m.id, m)).collect();
+    let refs_by_id: HashMap<u64, &ManifestRefs> = inputs.pinned.iter().map(|m| (m.id, m)).collect();
     let mut pinners: Vec<GarbagePinnerDto> = inputs
         .pinned_checkpoints
         .iter()
@@ -198,9 +195,8 @@ pub fn compute_garbage(inputs: &GarbageInputs) -> GarbageDto {
             }
         })
         .collect();
-    pinners.sort_by(|a, b| b.extra_bytes.cmp(&a.extra_bytes));
+    pinners.sort_by_key(|p| std::cmp::Reverse(p.extra_bytes));
 
-    let (compacted, wal, manifests) = (compacted.dto, wal.dto, manifests.dto);
     let stored_bytes = compacted.stored_bytes + wal.stored_bytes + manifests.stored_bytes;
     let live_bytes = compacted.live_bytes + wal.live_bytes + manifests.live_bytes;
     let pinned_bytes = compacted.pinned_bytes + wal.pinned_bytes + manifests.pinned_bytes;
@@ -252,24 +248,8 @@ mod tests {
         }
     }
 
-    fn compacted_entry(u: Ulid, size: u64, at: i64) -> CompactedEntry {
-        CompactedEntry {
-            ulid: u,
-            size_bytes: size,
-            last_modified: ts(at),
-        }
-    }
-
-    fn wal_entry(id: u64, size: u64, at: i64) -> WalEntry {
-        WalEntry {
-            id,
-            size_bytes: size,
-            last_modified: ts(at),
-        }
-    }
-
-    fn manifest_entry(id: u64, size: u64, at: i64) -> ManifestEntry {
-        ManifestEntry {
+    fn entry<Id>(id: Id, size: u64, at: i64) -> ObjectEntry<Id> {
+        ObjectEntry {
             id,
             size_bytes: size,
             last_modified: ts(at),
@@ -289,9 +269,9 @@ mod tests {
             expired_checkpoint_count: 0,
             dangling_checkpoint_count: 0,
             compacted_listing: &[
-                compacted_entry(live, 100, 1000),
-                compacted_entry(pinned, 40, 900),
-                compacted_entry(orphan, 7, 800),
+                entry(live, 100, 1000),
+                entry(pinned, 40, 900),
+                entry(orphan, 7, 800),
             ],
             wal_listing: &[],
             manifest_listing: &[],
@@ -321,9 +301,9 @@ mod tests {
             expired_checkpoint_count: 0,
             dangling_checkpoint_count: 0,
             compacted_listing: &[
-                compacted_entry(referenced, 100, 10),
-                compacted_entry(old_orphan, 7, 5),
-                compacted_entry(in_flight, 50, 2000),
+                entry(referenced, 100, 10),
+                entry(old_orphan, 7, 5),
+                entry(in_flight, 50, 2000),
             ],
             wal_listing: &[],
             manifest_listing: &[],
@@ -348,10 +328,10 @@ mod tests {
             dangling_checkpoint_count: 0,
             compacted_listing: &[],
             wal_listing: &[
-                wal_entry(3, 10, 100), // reclaimable
-                wal_entry(5, 10, 200), // pinned by checkpoint
-                wal_entry(7, 10, 300), // live window
-                wal_entry(9, 10, 400), // newer than manifest: live
+                entry(3, 10, 100), // reclaimable
+                entry(5, 10, 200), // pinned by checkpoint
+                entry(7, 10, 300), // live window
+                entry(9, 10, 400), // newer than manifest: live
             ],
             manifest_listing: &[],
             gc_cutoff: ts(1_000_000),
@@ -375,10 +355,10 @@ mod tests {
             compacted_listing: &[],
             wal_listing: &[],
             manifest_listing: &[
-                manifest_entry(1, 5, 100),
-                manifest_entry(3, 5, 200),
-                manifest_entry(5, 5, 300),
-                manifest_entry(6, 5, 400), // listing raced a newer write
+                entry(1, 5, 100),
+                entry(3, 5, 200),
+                entry(5, 5, 300),
+                entry(6, 5, 400), // listing raced a newer write
             ],
             gc_cutoff: ts(1_000_000),
         };
@@ -400,12 +380,9 @@ mod tests {
             live_checkpoint_count: 0,
             expired_checkpoint_count: 0,
             dangling_checkpoint_count: 0,
-            compacted_listing: &[
-                compacted_entry(live, 100, 100),
-                compacted_entry(orphan, 100, 100),
-            ],
+            compacted_listing: &[entry(live, 100, 100), entry(orphan, 100, 100)],
             wal_listing: &[],
-            manifest_listing: &[manifest_entry(2, 1_000_000, 100)],
+            manifest_listing: &[entry(2, 1_000_000, 100)],
             gc_cutoff: ts(1_000_000),
         };
         let out = compute_garbage(&inputs);
@@ -431,13 +408,10 @@ mod tests {
             live_checkpoint_count: 3,
             expired_checkpoint_count: 0,
             dangling_checkpoint_count: 1,
-            compacted_listing: &[
-                compacted_entry(shared, 100, 100),
-                compacted_entry(pinned_only, 40, 100),
-            ],
+            compacted_listing: &[entry(shared, 100, 100), entry(pinned_only, 40, 100)],
             wal_listing: &[
-                wal_entry(5, 10, 100), // in checkpoint window, replayed in latest
-                wal_entry(7, 10, 100), // live in latest — not extra
+                entry(5, 10, 100), // in checkpoint window, replayed in latest
+                entry(7, 10, 100), // live in latest — not extra
             ],
             manifest_listing: &[],
             gc_cutoff: ts(1_000_000),

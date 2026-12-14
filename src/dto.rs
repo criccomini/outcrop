@@ -1,8 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 
-/// Error body every endpoint returns on failure (see `ApiError`); declared
-/// here so the OpenAPI document can reference it.
+/// JSON response for an API error.
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct ErrorDto {
     pub error: String,
@@ -12,6 +11,7 @@ pub struct ErrorDto {
 pub struct KeyDto {
     pub hex: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub utf8: Option<String>,
 }
 
@@ -25,15 +25,11 @@ pub struct BoundDto {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, utoipa::ToSchema)]
 pub struct RangeDto {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub start: Option<BoundDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub end: Option<BoundDto>,
-}
-
-#[derive(Serialize, Clone, Debug, PartialEq, Eq, Hash, utoipa::ToSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum SstIdDto {
-    Compacted { ulid: String },
 }
 
 /// A logical view. Its size is the full physical SST estimate, even when
@@ -41,15 +37,19 @@ pub enum SstIdDto {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, utoipa::ToSchema)]
 pub struct SstViewDto {
     pub view_id: String,
-    pub sst_id: SstIdDto,
+    pub ulid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub first_key: Option<KeyDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_key: Option<KeyDto>,
     pub est_bytes: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub compression: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub visible_range: Option<RangeDto>,
 }
 
@@ -79,10 +79,12 @@ pub struct SegmentDto {
 pub struct CheckpointDto {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     pub manifest_id: u64,
     pub create_time: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub expire_time: Option<DateTime<Utc>>,
 }
 
@@ -99,6 +101,7 @@ pub struct ExternalDbDto {
     pub path: String,
     pub source_checkpoint_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub final_checkpoint_id: Option<String>,
     pub sst_count: usize,
     /// A clone with no final checkpoint on its parent no longer depends on it.
@@ -117,10 +120,13 @@ pub struct ManifestDto {
     pub last_l0_clock_tick: i64,
     pub recent_snapshot_min_seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_compacted_l0_sst_view_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub wal_object_store_uri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub segment_extractor_name: Option<String>,
     pub tree: TreeDto,
     pub segments: Vec<SegmentDto>,
@@ -140,6 +146,7 @@ pub struct ManifestIdDto {
 pub struct ManifestSummaryDto {
     pub id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_modified: Option<DateTime<Utc>>,
     pub writer_epoch: u64,
     pub compactor_epoch: u64,
@@ -151,14 +158,30 @@ pub struct ManifestSummaryDto {
     pub checkpoint_count: usize,
 }
 
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    Info,
+    Warn,
+    Error,
+}
+
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, utoipa::ToSchema)]
 pub struct WarningDto {
     #[schema(value_type = String)]
     pub code: &'static str,
-    /// "info" | "warn" | "error"
-    #[schema(value_type = String)]
-    pub severity: &'static str,
+    pub severity: Severity,
     pub message: String,
+}
+
+#[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
+pub struct ManifestTotals {
+    pub l0_count: usize,
+    pub sorted_run_count: usize,
+    /// Number of SST views, including multiple views of a shared file.
+    pub sst_count: usize,
+    pub l0_bytes: u64,
+    pub est_total_bytes: u64,
 }
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
@@ -169,38 +192,29 @@ pub struct OverviewDto {
     pub initialized: bool,
     pub writer_epoch: u64,
     pub compactor_epoch: u64,
-    pub l0_count: usize,
-    pub sorted_run_count: usize,
-    /// Number of SST views, including multiple views of a shared file.
-    pub sst_count: usize,
-    pub l0_bytes: u64,
-    pub est_total_bytes: u64,
+    #[serde(flatten)]
+    pub totals: ManifestTotals,
     pub segment_count: usize,
     pub next_wal_sst_id: u64,
     pub replay_after_wal_id: u64,
     pub last_l0_seq: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_l0_approx_time: Option<DateTime<Utc>>,
     pub recent_snapshot_min_seq: u64,
     pub checkpoint_count: usize,
     pub clone_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub wal_object_store_uri: Option<String>,
     pub manifest_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub oldest_manifest_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub latest_manifest_written_at: Option<DateTime<Utc>>,
     pub warnings: Vec<WarningDto>,
-}
-
-#[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
-pub struct LsmDto {
-    pub manifest_id: u64,
-    pub tree: TreeDto,
-    pub segments: Vec<SegmentDto>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub segment_extractor_name: Option<String>,
 }
 
 /// Per-level aggregate for the summary LSM view. `ssts` is present only
@@ -209,6 +223,7 @@ pub struct LsmDto {
 pub struct LevelSummaryDto {
     pub label: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub run_id: Option<u32>,
     pub is_l0: bool,
     pub sst_count: usize,
@@ -216,6 +231,7 @@ pub struct LevelSummaryDto {
     /// SSTs-per-bucket depth across the key space (read amplification).
     pub coverage: Vec<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub ssts: Option<Vec<SstViewDto>>,
 }
 
@@ -233,10 +249,12 @@ pub struct SegmentMetaDto {
 pub struct LsmSummaryDto {
     pub manifest_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub segment_extractor_name: Option<String>,
     pub segments: Vec<SegmentMetaDto>,
     /// Segment whose levels are below; absent = the root tree.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub segment: Option<usize>,
     pub root_sst_count: usize,
     /// Bucket count of every `coverage` array in `levels`.
@@ -252,8 +270,10 @@ pub struct LsmSummaryDto {
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct SstInfoDto {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub first_key: Option<KeyDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_key: Option<KeyDto>,
     pub index_offset: u64,
     pub index_len: u64,
@@ -262,6 +282,7 @@ pub struct SstInfoDto {
     pub stats_offset: u64,
     pub stats_len: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub compression: Option<String>,
     pub sst_type: String,
     pub filter_format: String,
@@ -299,6 +320,7 @@ pub struct SstDetailDto {
     pub last_modified: DateTime<Utc>,
     pub info: SstInfoDto,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub stats: Option<SstStatsDto>,
     pub index: BlockIndexDto,
 }
@@ -311,7 +333,7 @@ pub struct SourceDto {
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct OutputSstDto {
-    pub sst_id: SstIdDto,
+    pub ulid: String,
     pub est_bytes: u64,
 }
 
@@ -319,6 +341,7 @@ pub struct OutputSstDto {
 pub struct CompactionWorkerDto {
     pub worker_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub last_heartbeat: Option<DateTime<Utc>>,
 }
 
@@ -335,13 +358,16 @@ pub struct CompactionDto {
     pub status: String,
     pub is_drain: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub segment: Option<KeyDto>,
     pub sources: Vec<SourceDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub destination: Option<u32>,
     pub bytes_processed: u64,
     pub output_ssts: Vec<OutputSstDto>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub worker: Option<CompactionWorkerDto>,
     /// Worker progress may be available before the job's final outputs.
     pub subcompactions: Vec<SubcompactionDto>,
@@ -359,6 +385,7 @@ pub struct VersionedCompactionsDto {
 pub struct CompactorStateDto {
     pub manifest_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub compactions: Option<VersionedCompactionsDto>,
 }
 
@@ -425,8 +452,8 @@ pub struct ManifestDiffDto {
 }
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
-pub struct WalSstDto {
-    pub id: u64,
+pub struct ObjectEntry<Id> {
+    pub id: Id,
     pub size_bytes: u64,
     pub last_modified: DateTime<Utc>,
 }
@@ -439,9 +466,10 @@ pub struct WalDto {
     pub total_bytes: u64,
     pub total_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub wal_object_store_uri: Option<String>,
     /// Newest first, truncated to the requested limit.
-    pub entries: Vec<WalSstDto>,
+    pub entries: Vec<ObjectEntry<u64>>,
 }
 
 /// Aggregate view of one SST-list change: enough for a feed line.
@@ -496,12 +524,13 @@ pub struct HealthDto {
     pub store_count: usize,
     /// Discovered DBs as of the last scan; absent before the first scan.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub db_count: Option<usize>,
 }
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct DbInfoDto {
-    /// "{store}:{path}" — the URL-safe identity used by /api/dbs/{id}.
+    /// "{store}:{path}" — encode as a single segment in /api/dbs/{db}.
     pub id: String,
     pub store: String,
     pub path: String,
@@ -513,13 +542,19 @@ pub struct DbsDto {
     pub dbs: Vec<DbInfoDto>,
 }
 
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GcKind {
+    Compacted,
+    Wal,
+    Manifest,
+}
+
 /// One object observed to have disappeared from a listing between two
 /// refreshes — almost always a GC deletion.
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct GcEventDto {
-    /// "compacted" | "wal" | "manifest"
-    #[schema(value_type = String)]
-    pub kind: &'static str,
+    pub kind: GcKind,
     /// ULID for compacted SSTs, numeric id for WAL SSTs and manifests.
     pub id: String,
     pub size_bytes: u64,
@@ -532,6 +567,7 @@ pub struct GcEventDto {
     /// vanished (true = anomaly); absent when no manifest was available
     /// to judge against.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub referenced: Option<bool>,
 }
 
@@ -559,20 +595,26 @@ pub struct SearchManifestHitDto {
     pub places: Vec<String>,
 }
 
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchRole {
+    Job,
+    Output,
+}
+
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct SearchCompactionHitDto {
     /// Newest .compactions version containing this hit.
     pub version: u64,
     pub job_id: String,
-    /// "job" (the ULID is the job id) or "output" (an output SST).
-    #[schema(value_type = String)]
-    pub role: &'static str,
+    pub role: SearchRole,
 }
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct SearchCheckpointHitDto {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     pub manifest_id: u64,
 }
@@ -582,6 +624,7 @@ pub struct SearchDto {
     pub query: String,
     /// The compacted SST object itself, when it exists in the store.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub sst_object: Option<SearchSstObjectDto>,
     /// Manifests referencing the ULID, newest first (capped).
     pub manifests: Vec<SearchManifestHitDto>,
@@ -612,9 +655,11 @@ pub struct GarbageCategoryDto {
 pub struct GarbagePinnerDto {
     pub id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub name: Option<String>,
     pub manifest_id: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub expire_time: Option<DateTime<Utc>>,
     pub manifest_available: bool,
     /// Data bytes (compacted + WAL) referenced only via this checkpoint.
@@ -641,8 +686,10 @@ pub struct GarbageDto {
     /// stored / live over data objects (compacted + WAL); absent when
     /// nothing is live.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub space_amp: Option<f64>,
     /// When the oldest reclaimable object was written.
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
     pub oldest_reclaimable_at: Option<DateTime<Utc>>,
 }

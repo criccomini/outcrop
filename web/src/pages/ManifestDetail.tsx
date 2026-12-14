@@ -1,9 +1,11 @@
 import { Link } from 'react-router-dom'
-import { useDbPath, useManifest } from '../api/client'
+import { useManifest } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import { JsonTree } from '../components/JsonTree'
 import { Panel, Stat } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'
 import { formatBytes } from '../lib/format'
+import { manifestTotals } from '../lib/manifest'
 
 export default function ManifestDetail({ id }: { id: string }) {
   const query = useManifest(id)
@@ -19,17 +21,15 @@ export default function ManifestDetail({ id }: { id: string }) {
       </div>
       <QueryGate query={query}>
         {(m) => {
-          const sstCount =
-            m.tree.l0.length +
-            m.tree.runs.reduce((acc, r) => acc + r.ssts.length, 0)
+          const { l0Count, runCount, count, bytes } = manifestTotals(m)
           return (
             <div className="mt-6 space-y-6">
               <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-                <Stat label="Size" value={formatBytes(m.tree.total_bytes)} />
+                <Stat label="Size" value={formatBytes(bytes)} />
                 <Stat
                   label="SSTs"
-                  value={sstCount}
-                  sub={`${m.tree.l0.length} in L0 · ${m.tree.runs.length} runs`}
+                  value={count.toLocaleString()}
+                  sub={`${l0Count} in L0 · ${runCount} runs`}
                 />
                 <Stat
                   label="Checkpoints"

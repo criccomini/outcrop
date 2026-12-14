@@ -1,48 +1,33 @@
-//! Multi-DB core: holds the configured stores, runs (and caches) DB
-//! discovery across them, and lazily builds one `AppState` + API router per
-//! discovered DB. The per-DB router is the unchanged `routes::api_router`,
-//! so the registry is purely a layer above the existing single-DB code.
+//! Discovers databases across configured stores and lazily builds their cached state.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::Router;
-use chrono::{DateTime, Utc};
-use slatedb::object_store::ObjectStore;
+use chrono::Utc;
 
+use crate::config::Store;
 use crate::discovery::{discover, ScanLimits};
+use crate::dto::{DbInfoDto, DbsDto};
 use crate::error::ApiError;
 use crate::state::AppState;
 
-pub struct Store {
-    pub name: String,
-    pub provider: String,
-    pub object_store: Arc<dyn ObjectStore>,
-    pub roots: Vec<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct DbInfo {
-    pub id: String,
-    pub store: String,
-    pub path: String,
-}
-
 #[derive(Clone)]
-pub struct DbHandle {
-    pub state: Arc<AppState>,
-    pub router: Router,
+pub struct ScanResult {
+    pub listing: Arc<DbsDto>,
+    /// False when any root failed and had to reuse its last known DBs.
+    pub complete: bool,
+    fetched_at: Instant,
 }
-
-type ScanResult = (DateTime<Utc>, Vec<DbInfo>);
 
 /// Whether DB `path` lies under discovery root `root` (both
 /// store-relative, '/'-separated, no trailing slashes).
 fn under_root(path: &str, root: &str) -> bool {
     root.is_empty()
         || path == root
-        || path.strip_prefix(root).is_some_and(|rest| rest.starts_with('/'))
+        || path
+            .strip_prefix(root)
+            .is_some_and(|rest| rest.starts_with('/'))
 }
 
 pub struct Registry {
@@ -53,8 +38,9 @@ pub struct Registry {
     cache_ttl: Duration,
     /// Mutex held across the scan so concurrent callers share one walk,
     /// mirroring `TtlCache`.
-    scan: tokio::sync::Mutex<Option<(Instant, ScanResult)>>,
-    dbs: std::sync::Mutex<HashMap<String, DbHandle>>,
+    scan: tokio::sync::Mutex<Option<ScanResult>>,
+    /// Every discovered ID has a slot. Its caches are allocated on first use.
+    dbs: std::sync::Mutex<HashMap<String, Option<Arc<AppState>>>>,
 }
 
 impl Registry {
@@ -83,37 +69,36 @@ impl Registry {
         self.scan
             .try_lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|(_, (_, dbs))| dbs.len()))
+            .and_then(|g| g.as_ref().map(|scan| scan.listing.dbs.len()))
     }
 
     /// Discovers DBs across every store root, cached for `scan_ttl`. A
     /// (store, root) whose walk fails is logged and keeps the previous
     /// scan's DBs, so one bad store can't blank out the whole fleet and a
     /// transient LIST error can't 404 a store's live DBs for a scan_ttl.
-    pub async fn scan(&self, force: bool) -> Result<ScanResult, ApiError> {
+    pub async fn scan(&self, force: bool) -> ScanResult {
         let mut guard = self.scan.lock().await;
         if !force {
-            if let Some((at, result)) = guard.as_ref() {
-                if at.elapsed() < self.scan_ttl {
-                    return Ok(result.clone());
-                }
+            if let Some(scan) = guard
+                .as_ref()
+                .filter(|scan| scan.fetched_at.elapsed() < self.scan_ttl)
+            {
+                return scan.clone();
             }
         }
-        let prev: Vec<DbInfo> = guard
-            .as_ref()
-            .map(|(_, (_, dbs))| dbs.clone())
-            .unwrap_or_default();
-
-        let mut found: Vec<DbInfo> = Vec::new();
+        let prev = guard.as_ref().map_or(&[][..], |s| s.listing.dbs.as_slice());
+        let mut complete = true;
+        let mut found = Vec::new();
         for store in &self.stores {
             for root in &store.roots {
                 match discover(store.object_store.as_ref(), root, &self.limits).await {
-                    Ok(paths) => found.extend(paths.into_iter().map(|path| DbInfo {
+                    Ok(paths) => found.extend(paths.into_iter().map(|path| DbInfoDto {
                         id: format!("{}:{}", store.name, path),
                         store: store.name.clone(),
                         path,
                     })),
                     Err(e) => {
+                        complete = false;
                         tracing::warn!(
                             store = store.name,
                             root,
@@ -132,48 +117,57 @@ impl Registry {
         found.sort_by(|a, b| a.id.cmp(&b.id));
         found.dedup_by(|a, b| a.id == b.id);
 
-        // Drop handles for DBs that vanished: a DB recreated at the same
-        // path must get a fresh AppState, or its manifest-id-keyed caches
-        // (ids restart at 1) would serve the old DB's manifests forever.
+        // Carry caches across scans only for DBs that still exist. An old
+        // metrics scrape must never recreate a removed DB's cache.
         {
-            let ids: HashSet<&str> = found.iter().map(|d| d.id.as_str()).collect();
-            self.dbs.lock().unwrap().retain(|id, _| ids.contains(id.as_str()));
+            let mut states = self.dbs.lock().unwrap();
+            *states = found
+                .iter()
+                .map(|db| {
+                    let state = states.remove(&db.id).flatten();
+                    (db.id.clone(), state)
+                })
+                .collect();
         }
 
-        let result = (Utc::now(), found);
-        *guard = Some((Instant::now(), result.clone()));
-        Ok(result)
+        let result = ScanResult {
+            listing: Arc::new(DbsDto {
+                scanned_at: Utc::now(),
+                dbs: found,
+            }),
+            complete,
+            fetched_at: Instant::now(),
+        };
+        *guard = Some(result.clone());
+        result
     }
 
-    /// Resolves a DB id to its lazily-created handle. Only ids present in
-    /// the current scan resolve, so removed DBs 404 after the next scan.
-    pub async fn resolve(&self, id: &str) -> Result<DbHandle, ApiError> {
-        let (_, dbs) = self.scan(false).await?;
-        let Some(info) = dbs.iter().find(|d| d.id == id) else {
-            return Err(ApiError::NotFound(format!("no such database: {id}")));
-        };
+    /// Only ids in the current scan resolve. DB paths may contain slashes.
+    pub async fn resolve(&self, id: &str) -> Result<Arc<AppState>, ApiError> {
+        self.scan(false).await;
+        self.state_for(id)
+            .ok_or_else(|| ApiError::NotFound(format!("no such database: {id}")))
+    }
 
-        let mut map = self.dbs.lock().unwrap();
-        if let Some(handle) = map.get(id) {
-            return Ok(handle.clone());
-        }
-        let store = self
-            .stores
-            .iter()
-            .find(|s| s.name == info.store)
-            .expect("scan only yields configured stores");
-        let state = Arc::new(AppState::new(
-            info.path.clone(),
-            store.provider.clone(),
-            store.object_store.clone(),
-            self.cache_ttl,
-        ));
-        let handle = DbHandle {
-            state: state.clone(),
-            router: crate::routes::api_router(state),
-        };
-        map.insert(id.to_string(), handle.clone());
-        Ok(handle)
+    /// Resolve against an existing scan without another store walk.
+    pub fn state_for(&self, id: &str) -> Option<Arc<AppState>> {
+        let mut states = self.dbs.lock().unwrap();
+        let slot = states.get_mut(id)?;
+        let state = slot.get_or_insert_with(|| {
+            let (name, path) = id.split_once(':').expect("scan builds store:path ids");
+            let store = self
+                .stores
+                .iter()
+                .find(|s| s.name == name)
+                .expect("scan only yields configured stores");
+            Arc::new(AppState::new(
+                path.to_owned(),
+                store.provider.clone(),
+                store.object_store.clone(),
+                self.cache_ttl,
+            ))
+        });
+        Some(state.clone())
     }
 }
 
@@ -187,7 +181,7 @@ mod tests {
     use slatedb::object_store::path::Path;
     use slatedb::object_store::{
         self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
-        ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+        ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
 
     /// InMemory wrapper whose delimiter LISTs (what discovery walks) can be
@@ -234,7 +228,10 @@ mod tests {
         ) -> BoxStream<'static, object_store::Result<Path>> {
             self.inner.delete_stream(locations)
         }
-        fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        fn list(
+            &self,
+            prefix: Option<&Path>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
             self.inner.list(prefix)
         }
         async fn list_with_delimiter(
@@ -290,7 +287,9 @@ mod tests {
     #[tokio::test]
     async fn scan_finds_and_ids_dbs() {
         let registry = registry_with_one_db().await;
-        let (_, dbs) = registry.scan(false).await.unwrap();
+        let scan = registry.scan(false).await;
+        assert!(scan.complete);
+        let dbs = &scan.listing.dbs;
         assert_eq!(dbs.len(), 1);
         assert_eq!(dbs[0].id, "mem:demo");
         assert_eq!(dbs[0].store, "mem");
@@ -309,22 +308,27 @@ mod tests {
             .await
             .unwrap();
         let registry = registry_over(store.clone());
-        let (_, dbs) = registry.scan(false).await.unwrap();
-        assert_eq!(dbs.len(), 1);
+        let scan = registry.scan(false).await;
+        assert!(scan.complete);
+        assert_eq!(scan.listing.dbs.len(), 1);
+        let previous = registry.resolve("mem:demo").await.unwrap();
 
         // Outage: a forced scan must not blank out the known DBs, and they
         // must keep resolving.
         store.fail_lists.store(true, Ordering::Relaxed);
-        let (_, dbs) = registry.scan(true).await.unwrap();
-        assert_eq!(dbs.len(), 1);
-        assert_eq!(dbs[0].id, "mem:demo");
-        assert!(registry.resolve("mem:demo").await.is_ok());
+        let scan = registry.scan(true).await;
+        assert!(!scan.complete);
+        assert_eq!(scan.listing.dbs.len(), 1);
+        assert_eq!(scan.listing.dbs[0].id, "mem:demo");
+        let cached = registry.resolve("mem:demo").await.unwrap();
+        assert!(Arc::ptr_eq(&previous, &cached));
 
         // Recovery: a real deletion is still observed by the next walk.
         store.fail_lists.store(false, Ordering::Relaxed);
         store.delete(&Path::from(DEMO_MANIFEST)).await.unwrap();
-        let (_, dbs) = registry.scan(true).await.unwrap();
-        assert!(dbs.is_empty());
+        let scan = registry.scan(true).await;
+        assert!(scan.complete);
+        assert!(scan.listing.dbs.is_empty());
     }
 
     #[tokio::test]
@@ -340,9 +344,10 @@ mod tests {
         let registry = registry_over(store.clone());
         let old = registry.resolve("mem:demo").await.unwrap();
 
-        // DB deleted: the next scan must evict its handle.
+        // DB deleted: the next scan must evict its state.
         store.delete(&Path::from(DEMO_MANIFEST)).await.unwrap();
-        registry.scan(true).await.unwrap();
+        registry.scan(true).await;
+        assert!(registry.state_for("mem:demo").is_none());
         assert!(registry.resolve("mem:demo").await.is_err());
 
         // Recreated at the same path: must not see the old AppState (its
@@ -354,9 +359,9 @@ mod tests {
             )
             .await
             .unwrap();
-        registry.scan(true).await.unwrap();
+        registry.scan(true).await;
         let new = registry.resolve("mem:demo").await.unwrap();
-        assert!(!Arc::ptr_eq(&old.state, &new.state));
+        assert!(!Arc::ptr_eq(&old, &new));
     }
 
     #[test]
@@ -369,11 +374,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_caches_handles_and_rejects_unknown_ids() {
+    async fn resolve_caches_state_and_rejects_unknown_ids() {
         let registry = registry_with_one_db().await;
         let a = registry.resolve("mem:demo").await.unwrap();
         let b = registry.resolve("mem:demo").await.unwrap();
-        assert!(Arc::ptr_eq(&a.state, &b.state));
+        assert!(Arc::ptr_eq(&a, &b));
         assert!(registry.resolve("mem:nope").await.is_err());
         assert!(registry.resolve("other:demo").await.is_err());
     }

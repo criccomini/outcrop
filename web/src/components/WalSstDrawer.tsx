@@ -1,37 +1,14 @@
-import { useDbId } from '../api/client'
-import type { WalSstDto } from '../api/types'
-import { useEscape } from '../lib/escape'
+import { useDbId } from '../lib/dbroute'
+import type { WalDto } from '../api/types'
+import { Drawer, Row, SectionTitle } from './Details'
 import { formatBytes, formatRelative, formatTime } from '../lib/format'
 
-function Row({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <div className="flex justify-between gap-4 py-1 text-sm">
-      <span className="shrink-0 text-ink-4">{label}</span>
-      <span className="min-w-0 break-all text-right text-ink-2">{children}</span>
-    </div>
-  )
-}
-
-function SectionTitle({ children }: { children: React.ReactNode }) {
-  return (
-    <h4 className="mt-4 mb-1 text-xs font-semibold uppercase tracking-wider text-ink-5">
-      {children}
-    </h4>
-  )
-}
-
-/**
- * Right-hand drawer for a WAL SST, mirroring the compacted-SST drawer on
- * the LSM page. Listing metadata only: slatedb's public SstReader opens
- * compacted SSTs exclusively, so block-level drill-down isn't available
- * for WAL files.
- */
 export function WalSstDrawer({
   entry,
   replayAfterWalId,
   onClose,
 }: {
-  entry: WalSstDto
+  entry: WalDto['entries'][number]
   replayAfterWalId: number
   onClose: () => void
 }) {
@@ -39,22 +16,8 @@ export function WalSstDrawer({
   const dbPath = dbId.slice(dbId.indexOf(':') + 1)
   const location = `${dbPath}/wal/${String(entry.id).padStart(20, '0')}.sst`
   const unreplayed = entry.id > replayAfterWalId
-  useEscape(true, onClose)
   return (
-    <aside className="fixed inset-y-0 right-0 z-30 w-full max-w-[26rem] overflow-y-auto border-l border-ink-7 bg-surface-1 p-5 shadow-lg xl:top-14 xl:z-10">
-      <div className="flex items-start justify-between gap-2">
-        <div>
-          <h3 className="font-serif text-lg text-ink-1">WAL SST</h3>
-          <div className="font-mono text-xs break-all text-ink-4">#{entry.id}</div>
-        </div>
-        <button
-          onClick={onClose}
-          className="rounded-md px-2 py-1 text-ink-4 hover:bg-surface-2 hover:text-ink-1"
-          aria-label="Close"
-        >
-          ✕
-        </button>
-      </div>
+    <Drawer title="WAL SST" id={`#${entry.id}`} onClose={onClose}>
       <div className="mt-2">
         <SectionTitle>File</SectionTitle>
         <Row label="Size">{formatBytes(entry.size_bytes)}</Row>
@@ -85,6 +48,6 @@ export function WalSstDrawer({
           Tree page.
         </p>
       </div>
-    </aside>
+    </Drawer>
   )
 }

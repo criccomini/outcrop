@@ -35,19 +35,19 @@ const DB_ROOT_PROBE_LIMIT: usize = 50;
 /// Listings are lexicographic and strays like `.DS_Store` sort before the
 /// numbered manifests, so a bounded prefix of the listing is scanned
 /// rather than only the first object.
-async fn is_db_root(store: &dyn ObjectStore, manifest_prefix: &Path) -> bool {
+async fn is_db_root(store: &dyn ObjectStore, manifest_prefix: &Path) -> anyhow::Result<bool> {
     let mut stream = store.list(Some(manifest_prefix)).take(DB_ROOT_PROBE_LIMIT);
-    while let Ok(Some(meta)) = stream.try_next().await {
+    while let Some(meta) = stream.try_next().await? {
         let is_manifest = meta
             .location
             .filename()
             .and_then(|name| name.strip_suffix(".manifest"))
             .is_some_and(|stem| stem.parse::<u64>().is_ok());
         if is_manifest {
-            return true;
+            return Ok(true);
         }
     }
-    false
+    Ok(false)
 }
 
 /// DB root paths under `root`, breadth-first, sorted.
@@ -84,7 +84,7 @@ pub async fn discover(
             .iter()
             .find(|p| p.filename() == Some("manifest"));
         if let Some(manifest_prefix) = manifest_child {
-            if is_db_root(store, manifest_prefix).await {
+            if is_db_root(store, manifest_prefix).await? {
                 found.push(prefix.as_ref().to_string());
                 continue; // never descend into a DB
             }
@@ -111,7 +111,10 @@ mod tests {
         let store = InMemory::new();
         for p in paths {
             store
-                .put(&Path::from(*p), slatedb::bytes::Bytes::from_static(b"x").into())
+                .put(
+                    &Path::from(*p),
+                    slatedb::bytes::Bytes::from_static(b"x").into(),
+                )
                 .await
                 .unwrap();
         }

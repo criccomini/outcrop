@@ -1,32 +1,45 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query};
 use axum::Json;
+use serde::Deserialize;
 use ulid::Ulid;
 
 use crate::convert::key_dto;
 use crate::dto::{BlockIndexDto, BlockMetaDto, SstDetailDto, SstInfoDto, SstStatsDto};
 use crate::error::ApiError;
-use crate::state::AppState;
+use crate::routes::DbState;
 
 /// Cap on block-index entries returned; large SSTs can have tens of
 /// thousands of blocks.
 const MAX_INDEX_BLOCKS: usize = 2000;
 
-#[utoipa::path(get, path = "/api/dbs/{db}/ssts/{ulid}", tag = "ssts", params(crate::routes::DbPathParam, ("ulid" = String, Path, description = "Compacted SST ULID")), responses(
+#[derive(Deserialize, utoipa::IntoParams)]
+#[into_params(parameter_in = Query)]
+pub struct SstParams {
+    /// Number of block-index entries to return (default and maximum 2000).
+    block_limit: Option<usize>,
+}
+
+#[utoipa::path(get, path = "/api/dbs/{db}/ssts/{ulid}", operation_id = "get_sst", tag = "ssts", params(crate::routes::DbPathParam, ("ulid" = String, Path, description = "Compacted SST ULID"), SstParams), responses(
     (status = 200, description = "SST metadata, stats and block index", body = SstDetailDto),
     (status = 400, description = "Invalid ULID", body = crate::dto::ErrorDto),
     (status = 404, description = "Unknown database or missing resource", body = crate::dto::ErrorDto),
 ))]
 pub async fn get_one(
-    State(state): State<Arc<AppState>>,
-    Path(ulid_str): Path<String>,
-) -> Result<Json<SstDetailDto>, ApiError> {
+    DbState(state): DbState,
+    Path((_, ulid_str)): Path<(String, String)>,
+    Query(params): Query<SstParams>,
+) -> Result<Json<Arc<SstDetailDto>>, ApiError> {
+    let limit = params
+        .block_limit
+        .unwrap_or(MAX_INDEX_BLOCKS)
+        .min(MAX_INDEX_BLOCKS);
     let ulid = Ulid::from_string(&ulid_str)
         .map_err(|_| ApiError::BadRequest(format!("invalid SST ULID '{ulid_str}'")))?;
 
-    if let Some(detail) = state.sst_details.get(&ulid) {
-        return Ok(Json((*detail).clone()));
+    if let Some(detail) = state.sst_details.get(&(ulid, limit)) {
+        return Ok(Json(detail));
     }
 
     let file = state.sst_reader.open(ulid).await.map_err(|e| {
@@ -75,10 +88,10 @@ pub async fn get_one(
         }),
         index: BlockIndexDto {
             total_blocks: index.len(),
-            truncated: index.len() > MAX_INDEX_BLOCKS,
+            truncated: index.len() > limit,
             blocks: index
                 .iter()
-                .take(MAX_INDEX_BLOCKS)
+                .take(limit)
                 .map(|(offset, first_key)| BlockMetaDto {
                     offset,
                     first_key: key_dto(first_key),
@@ -88,6 +101,6 @@ pub async fn get_one(
     };
 
     let detail = Arc::new(detail);
-    state.sst_details.put(ulid, detail.clone());
-    Ok(Json((*detail).clone()))
+    state.sst_details.put((ulid, limit), detail.clone());
+    Ok(Json(detail))
 }

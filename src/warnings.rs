@@ -1,120 +1,124 @@
-use std::collections::HashSet;
-
 use chrono::{DateTime, Duration, Utc};
+use slatedb::manifest::VersionedManifest;
 
-use crate::dto::{ManifestDto, TreeDto, WarningDto};
+use crate::dto::{ObjectEntry, Severity, WarningDto};
 
-/// slatedb's default `l0_max_ssts`; the writer's actual setting isn't
-/// recorded in the manifest, so warn at the default.
+/// The writer's actual l0_max_ssts isn't recorded. Warn at SlateDB's default.
 const L0_WARN_COUNT: usize = 8;
-/// How stale the latest manifest may be before an informational notice.
 const STALE_MANIFEST_AFTER_MINS: i64 = 10;
-/// Un-replayed WAL SSTs before warning about replay backlog.
 const WAL_WINDOW_WARN: u64 = 100;
-/// How long past expiry a checkpoint may linger before it's suspicious.
-/// Compactions create internal checkpoints with a default lifetime of 15
-/// minutes. Allow three default 10-minute GC intervals after expiry before
-/// warning, since a sweep reads every checkpointed manifest under churn.
+/// Compactions create short-lived checkpoints. Allow three default
+/// 10-minute GC intervals for the collector to sweep expired ones.
 const EXPIRED_CHECKPOINT_GRACE_MINS: i64 = 30;
 
-pub struct WarningInputs<'a> {
-    pub manifest: &'a ManifestDto,
-    /// Manifest ids that still exist in the object store.
-    pub live_manifest_ids: &'a HashSet<u64>,
-    pub latest_manifest_written_at: Option<DateTime<Utc>>,
-    /// Injected so rules are testable with a fixed clock.
-    pub now: DateTime<Utc>,
+pub fn compute_warnings(
+    m: &VersionedManifest,
+    entries: &[ObjectEntry<u64>],
+    now: DateTime<Utc>,
+) -> Vec<WarningDto> {
+    // Inspect only the counts and checkpoint metadata needed by the rules.
+    let trees = std::iter::once((None, m.l0().len())).chain(
+        m.segments()
+            .iter()
+            .map(|s| (Some(s.prefix().as_ref()), s.l0().len())),
+    );
+    evaluate(
+        m.checkpoints()
+            .iter()
+            .map(|c| (c.manifest_id, c.expire_time)),
+        trees,
+        m.next_wal_sst_id(),
+        m.replay_after_wal_id(),
+        entries,
+        now,
+    )
 }
 
-pub fn compute_warnings(i: &WarningInputs) -> Vec<WarningDto> {
+fn evaluate<'a>(
+    checkpoints: impl IntoIterator<Item = (u64, Option<DateTime<Utc>>)>,
+    trees: impl IntoIterator<Item = (Option<&'a [u8]>, usize)>,
+    next_wal_sst_id: u64,
+    replay_after_wal_id: u64,
+    entries: &[ObjectEntry<u64>],
+    now: DateTime<Utc>,
+) -> Vec<WarningDto> {
     let mut out = Vec::new();
-    let m = i.manifest;
-
-    let stale_expiries: Vec<DateTime<Utc>> = m
-        .checkpoints
-        .iter()
-        .filter_map(|c| c.expire_time)
-        .filter(|t| i.now - *t > Duration::minutes(EXPIRED_CHECKPOINT_GRACE_MINS))
-        .collect();
-    if let Some(oldest) = stale_expiries.iter().min() {
-        let stale = stale_expiries.len();
+    let mut stale = 0;
+    let mut oldest = None;
+    let mut missing = 0;
+    let mut first_missing = None;
+    for (id, expiry) in checkpoints {
+        if let Some(t) =
+            expiry.filter(|t| now - *t > Duration::minutes(EXPIRED_CHECKPOINT_GRACE_MINS))
+        {
+            stale += 1;
+            oldest = Some(oldest.unwrap_or(t).min(t));
+        }
+        if entries.binary_search_by_key(&id, |e| e.id).is_err() {
+            missing += 1;
+            first_missing.get_or_insert(id);
+        }
+    }
+    if let Some(oldest) = oldest {
         out.push(WarningDto {
             code: "expired_checkpoint",
-            severity: "warn",
+            severity: Severity::Warn,
             message: format!(
                 "{stale} checkpoint{} expired over {EXPIRED_CHECKPOINT_GRACE_MINS} minutes ago \
                  and never swept (oldest {}m) — is the garbage collector running?",
                 if stale > 1 { "s" } else { "" },
-                (i.now - *oldest).num_minutes()
+                (now - oldest).num_minutes()
             ),
         });
     }
-
-    let gced: Vec<u64> = m
-        .checkpoints
-        .iter()
-        .filter(|c| !i.live_manifest_ids.contains(&c.manifest_id))
-        .map(|c| c.manifest_id)
-        .collect();
-    if !gced.is_empty() {
+    if let Some(id) = first_missing {
         out.push(WarningDto {
             code: "checkpoint_manifest_gced",
-            severity: "error",
+            severity: Severity::Error,
             message: format!(
-                "{} checkpoint{} reference manifest versions that no longer exist (e.g. #{})",
-                gced.len(),
-                if gced.len() > 1 { "s" } else { "" },
-                gced[0]
+                "{missing} checkpoint{} reference manifest versions that no longer exist (e.g. #{id})",
+                if missing > 1 { "s" } else { "" },
             ),
         });
     }
 
-    // l0_max_ssts applies per tree: check the root tree and each segment
-    // tree individually rather than summed totals.
-    let trees: Vec<(Option<&str>, &TreeDto)> = std::iter::once((None, &m.tree))
-        .chain(
-            m.segments
-                .iter()
-                .map(|s| (Some(s.prefix.hex.as_str()), &s.tree)),
-        )
-        .collect();
-    for (segment, tree) in trees {
-        if tree.l0.len() >= L0_WARN_COUNT {
+    // l0_max_ssts applies to each segment and the root independently.
+    for (segment, count) in trees {
+        if count >= L0_WARN_COUNT {
             let location = match segment {
-                Some(prefix) => format!("segment 0x{prefix}"),
+                Some(prefix) => format!("segment 0x{}", hex::encode(prefix)),
                 None => "L0".to_string(),
             };
             out.push(WarningDto {
                 code: "l0_backlog",
-                severity: "warn",
+                severity: Severity::Warn,
                 message: format!(
-                    "{} L0 SSTs in {location} (slatedb's default flush cap is {L0_WARN_COUNT}) — is the compactor keeping up?",
-                    tree.l0.len()
+                    "{count} L0 SSTs in {location} (slatedb's default flush cap is {L0_WARN_COUNT}) — is the compactor keeping up?"
                 ),
             });
         }
     }
 
-    if let Some(at) = i.latest_manifest_written_at {
-        if i.now - at > Duration::minutes(STALE_MANIFEST_AFTER_MINS) {
-            out.push(WarningDto {
-                code: "stale_manifest",
-                severity: "info",
-                message: format!(
-                    "no manifest update in over {STALE_MANIFEST_AFTER_MINS} minutes — the DB may simply be idle"
-                ),
-            });
-        }
+    if entries
+        .last()
+        .is_some_and(|e| now - e.last_modified > Duration::minutes(STALE_MANIFEST_AFTER_MINS))
+    {
+        out.push(WarningDto {
+            code: "stale_manifest",
+            severity: Severity::Info,
+            message: format!(
+                "no manifest update in over {STALE_MANIFEST_AFTER_MINS} minutes — the DB may simply be idle"
+            ),
+        });
     }
 
-    let wal_window = m
-        .next_wal_sst_id
+    let wal_window = next_wal_sst_id
         .saturating_sub(1)
-        .saturating_sub(m.replay_after_wal_id);
+        .saturating_sub(replay_after_wal_id);
     if wal_window > WAL_WINDOW_WARN {
         out.push(WarningDto {
             code: "wal_window_large",
-            severity: "warn",
+            severity: Severity::Warn,
             message: format!(
                 "{wal_window} un-replayed WAL SSTs — restart replay will be slow and L0 flushes may be falling behind"
             ),
@@ -127,109 +131,38 @@ pub fn compute_warnings(i: &WarningInputs) -> Vec<WarningDto> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::{CheckpointDto, KeyDto, SegmentDto, SstIdDto, SstViewDto};
-
-    fn manifest() -> ManifestDto {
-        ManifestDto {
-            id: 10,
-            initialized: true,
-            writer_epoch: 1,
-            compactor_epoch: 1,
-            next_wal_sst_id: 6,
-            replay_after_wal_id: 5,
-            last_l0_seq: 100,
-            last_l0_clock_tick: 0,
-            recent_snapshot_min_seq: 0,
-            last_compacted_l0_sst_view_id: None,
-            wal_object_store_uri: None,
-            segment_extractor_name: None,
-            tree: TreeDto {
-                l0: vec![],
-                runs: vec![],
-                l0_bytes: 0,
-                total_bytes: 0,
-            },
-            segments: vec![],
-            checkpoints: vec![],
-            external_dbs: vec![],
-        }
-    }
-
-    fn sst(view_id: &str) -> SstViewDto {
-        SstViewDto {
-            view_id: view_id.to_string(),
-            sst_id: SstIdDto::Compacted {
-                ulid: view_id.to_string(),
-            },
-            first_key: None,
-            last_key: None,
-            est_bytes: 1,
-            compression: None,
-            visible_range: None,
-        }
-    }
-
-    fn checkpoint(manifest_id: u64, expire_time: Option<DateTime<Utc>>) -> CheckpointDto {
-        CheckpointDto {
-            id: format!("cp-{manifest_id}"),
-            name: None,
-            manifest_id,
-            create_time: DateTime::from_timestamp(0, 0).unwrap(),
-            expire_time,
-        }
-    }
 
     fn now() -> DateTime<Utc> {
         DateTime::from_timestamp(1_000_000, 0).unwrap()
     }
 
-    fn codes(m: &ManifestDto, live: &[u64], written_at: Option<DateTime<Utc>>) -> Vec<&'static str> {
-        let live: HashSet<u64> = live.iter().copied().collect();
-        compute_warnings(&WarningInputs {
-            manifest: m,
-            live_manifest_ids: &live,
-            latest_manifest_written_at: written_at,
-            now: now(),
-        })
-        .iter()
-        .map(|w| w.code)
-        .collect()
+    fn manifest(age_mins: i64) -> ObjectEntry<u64> {
+        ObjectEntry {
+            id: 10,
+            size_bytes: 1,
+            last_modified: now() - Duration::minutes(age_mins),
+        }
     }
 
     #[test]
     fn healthy_manifest_has_no_warnings() {
-        let m = manifest();
-        assert!(codes(&m, &[10], Some(now())).is_empty());
+        assert!(evaluate([], [(None, 2)], 6, 5, &[manifest(0)], now()).is_empty());
     }
 
     #[test]
     fn recently_expired_checkpoints_are_normal_gc_lag() {
-        // The compactor creates 15-minute checkpoints by default.
-        // Expired ones awaiting the next GC sweep must not warn.
-        let mut m = manifest();
-        m.checkpoints = vec![
-            checkpoint(10, Some(now() - Duration::minutes(30))),
-            checkpoint(10, Some(now() + Duration::minutes(1))),
-            checkpoint(10, None),
+        let checkpoints = [
+            (10, Some(now() - Duration::minutes(30))),
+            (10, Some(now() + Duration::minutes(1))),
+            (10, None),
         ];
-        assert!(codes(&m, &[10], Some(now())).is_empty());
+        assert!(evaluate(checkpoints, [], 6, 5, &[manifest(0)], now()).is_empty());
     }
 
     #[test]
     fn long_stale_expired_checkpoint_warns() {
-        let mut m = manifest();
-        m.checkpoints = vec![
-            checkpoint(10, Some(now() - Duration::minutes(45))),
-            checkpoint(10, Some(now() - Duration::minutes(31))),
-            checkpoint(10, Some(now() - Duration::minutes(1))),
-        ];
-        let live: HashSet<u64> = [10].into_iter().collect();
-        let warnings = compute_warnings(&WarningInputs {
-            manifest: &m,
-            live_manifest_ids: &live,
-            latest_manifest_written_at: Some(now()),
-            now: now(),
-        });
+        let checkpoints = [31, 45, 1].map(|age| (10, Some(now() - Duration::minutes(age))));
+        let warnings = evaluate(checkpoints, [], 6, 5, &[manifest(0)], now());
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].code, "expired_checkpoint");
         assert!(warnings[0].message.contains("2 checkpoints"));
@@ -238,79 +171,38 @@ mod tests {
 
     #[test]
     fn checkpoint_referencing_gced_manifest_errors() {
-        let mut m = manifest();
-        m.checkpoints = vec![checkpoint(3, None)];
-        assert_eq!(
-            codes(&m, &[10], Some(now())),
-            vec!["checkpoint_manifest_gced"]
-        );
+        let warnings = evaluate([(3, None)], [], 6, 5, &[manifest(0)], now());
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "checkpoint_manifest_gced");
+        assert_eq!(warnings[0].severity, Severity::Error);
     }
 
     #[test]
     fn l0_backlog_warns_per_tree() {
-        let mut m = manifest();
-        m.tree.l0 = (0..8).map(|n| sst(&format!("r{n}"))).collect();
-        m.segments = vec![
-            SegmentDto {
-                prefix: KeyDto {
-                    hex: "aa".to_string(),
-                    utf8: None,
-                },
-                tree: TreeDto {
-                    l0: (0..9).map(|n| sst(&format!("s{n}"))).collect(),
-                    runs: vec![],
-                    l0_bytes: 0,
-                    total_bytes: 0,
-                },
-            },
-            SegmentDto {
-                prefix: KeyDto {
-                    hex: "bb".to_string(),
-                    utf8: None,
-                },
-                tree: TreeDto {
-                    l0: vec![sst("t0")],
-                    runs: vec![],
-                    l0_bytes: 0,
-                    total_bytes: 0,
-                },
-            },
-        ];
-        assert_eq!(
-            codes(&m, &[10], Some(now())),
-            vec!["l0_backlog", "l0_backlog"]
-        );
+        let trees = [(None, 8), (Some(&[0xaa][..]), 9), (Some(&[0xbb][..]), 1)];
+        let warnings = evaluate([], trees, 6, 5, &[manifest(0)], now());
+        assert_eq!(warnings.len(), 2);
+        assert!(warnings.iter().all(|w| w.code == "l0_backlog"));
+        assert!(warnings[1].message.contains("segment 0xaa"));
     }
 
     #[test]
     fn stale_manifest_is_informational() {
-        let m = manifest();
-        let written = now() - Duration::minutes(11);
-        let live: HashSet<u64> = [10].into_iter().collect();
-        let warnings = compute_warnings(&WarningInputs {
-            manifest: &m,
-            live_manifest_ids: &live,
-            latest_manifest_written_at: Some(written),
-            now: now(),
-        });
+        let warnings = evaluate([], [], 6, 5, &[manifest(11)], now());
         assert_eq!(warnings.len(), 1);
         assert_eq!(warnings[0].code, "stale_manifest");
-        assert_eq!(warnings[0].severity, "info");
+        assert_eq!(warnings[0].severity, Severity::Info);
     }
 
     #[test]
     fn large_wal_window_warns() {
-        let mut m = manifest();
-        m.next_wal_sst_id = 202;
-        m.replay_after_wal_id = 100;
-        assert_eq!(codes(&m, &[10], Some(now())), vec!["wal_window_large"]);
+        let warnings = evaluate([], [], 202, 100, &[], now());
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "wal_window_large");
     }
 
     #[test]
     fn wal_window_never_underflows() {
-        let mut m = manifest();
-        m.next_wal_sst_id = 1;
-        m.replay_after_wal_id = 0;
-        assert!(codes(&m, &[10], Some(now())).is_empty());
+        assert!(evaluate([], [], 0, 100, &[], now()).is_empty());
     }
 }

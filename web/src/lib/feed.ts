@@ -4,7 +4,7 @@ import type {
   DiffSummaryDto,
   RunChangeSummaryDto,
 } from '../api/types'
-import { formatBytes } from './format'
+import { formatBytes } from './format.ts'
 
 /** Category of a feed entry, used for the chip rail on the Activity page. */
 export type FeedKind = 'flush' | 'compaction' | 'checkpoint' | 'gc' | 'clone' | 'meta'
@@ -13,7 +13,7 @@ const plural = (n: number) => (n > 1 ? 's' : '')
 const sum = (ns: number[]) => ns.reduce((a, b) => a + b, 0)
 
 /** Incremental commits can rewrite views while retaining every input run. */
-export function changedRunsText(changes: RunChangeSummaryDto[]): string {
+function changedRunsText(changes: RunChangeSummaryDto[]): string {
   const runs = changes.map((r) => `SR ${r.id}`).join(', ')
   const added = sum(changes.map((r) => r.added.count))
   const removed = sum(changes.map((r) => r.removed.count))
@@ -26,7 +26,8 @@ function checkpointLabel(c: CheckpointDto): string {
   return c.name ? `'${c.name}'` : c.id.slice(0, 8)
 }
 
-function structuralChanges(d: DiffSummaryDto): number {
+/** Transitions that can be grouped in the activity feed. */
+export function isFlushOrBookkeeping(d: DiffSummaryDto): boolean {
   return (
     d.l0_removed.count +
     d.runs_added.length +
@@ -38,18 +39,8 @@ function structuralChanges(d: DiffSummaryDto): number {
     d.checkpoints_removed.length +
     d.checkpoints_changed +
     d.external_dbs_added +
-    d.external_dbs_removed
+    d.external_dbs_removed === 0
   )
-}
-
-/** True when the transition only adds L0 SSTs (plus scalar bookkeeping). */
-export function isPureFlush(d: DiffSummaryDto): boolean {
-  return d.l0_added.count > 0 && structuralChanges(d) === 0
-}
-
-/** True when nothing but scalar fields moved. */
-export function isScalarOnly(d: DiffSummaryDto): boolean {
-  return d.l0_added.count === 0 && structuralChanges(d) === 0
 }
 
 /**
@@ -127,16 +118,14 @@ export function classify(
   }
   if (d.checkpoints_removed.length) {
     const t = at ? Date.parse(at) : NaN
-    const expired = Number.isNaN(t)
-      ? []
-      : d.checkpoints_removed.filter(
-          (c) => c.expire_time && Date.parse(c.expire_time) <= t,
-        )
-    const other = d.checkpoints_removed.filter((c) => !expired.includes(c))
-    if (expired.length) {
+    const other = d.checkpoints_removed.filter(
+      (c) => !(c.expire_time && Date.parse(c.expire_time) <= t),
+    )
+    const expired = d.checkpoints_removed.length - other.length
+    if (expired) {
       kinds.add('gc')
       parts.push(
-        `${expired.length} expired checkpoint${plural(expired.length)} removed`,
+        `${expired} expired checkpoint${plural(expired)} removed`,
       )
     }
     if (other.length) {
@@ -191,6 +180,6 @@ export function compactionJobSummary(c: CompactionDto): string {
     ...(l0 ? [`${l0} L0 SST${plural(l0)}`] : []),
     ...c.sources.filter((s) => s.kind === 'sorted_run').map((s) => `SR ${s.id}`),
   ]
-  const dest = c.destination !== undefined ? `SR ${c.destination}` : '—'
-  return `${c.is_drain ? 'drain ' : ''}${sources.join(' + ')} → ${dest}`
+  const dest = c.is_drain ? 'drain' : `SR ${c.destination ?? '?'}`
+  return `${sources.join(' + ')} → ${dest}`
 }

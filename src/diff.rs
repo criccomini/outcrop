@@ -12,10 +12,8 @@ use crate::dto::*;
 pub fn diff_manifests(a: &ManifestDto, b: &ManifestDto) -> ManifestDiffDto {
     let (l0_added, l0_removed) = diff_ssts(&all_l0(a), &all_l0(b));
 
-    let a_runs: BTreeMap<u32, &SortedRunDto> =
-        all_runs(a).into_iter().map(|r| (r.id, r)).collect();
-    let b_runs: BTreeMap<u32, &SortedRunDto> =
-        all_runs(b).into_iter().map(|r| (r.id, r)).collect();
+    let a_runs: BTreeMap<u32, &SortedRunDto> = all_runs(a).into_iter().map(|r| (r.id, r)).collect();
+    let b_runs: BTreeMap<u32, &SortedRunDto> = all_runs(b).into_iter().map(|r| (r.id, r)).collect();
     let mut runs_added = vec![];
     let mut runs_removed = vec![];
     let mut runs_changed = vec![];
@@ -116,8 +114,16 @@ pub fn diff_manifests(a: &ManifestDto, b: &ManifestDto) -> ManifestDiffDto {
             });
         }
     };
-    scalar("initialized", a.initialized.to_string(), b.initialized.to_string());
-    scalar("writer_epoch", a.writer_epoch.to_string(), b.writer_epoch.to_string());
+    scalar(
+        "initialized",
+        a.initialized.to_string(),
+        b.initialized.to_string(),
+    );
+    scalar(
+        "writer_epoch",
+        a.writer_epoch.to_string(),
+        b.writer_epoch.to_string(),
+    );
     scalar(
         "compactor_epoch",
         a.compactor_epoch.to_string(),
@@ -133,7 +139,11 @@ pub fn diff_manifests(a: &ManifestDto, b: &ManifestDto) -> ManifestDiffDto {
         a.replay_after_wal_id.to_string(),
         b.replay_after_wal_id.to_string(),
     );
-    scalar("last_l0_seq", a.last_l0_seq.to_string(), b.last_l0_seq.to_string());
+    scalar(
+        "last_l0_seq",
+        a.last_l0_seq.to_string(),
+        b.last_l0_seq.to_string(),
+    );
     scalar(
         "last_l0_clock_tick",
         a.last_l0_clock_tick.to_string(),
@@ -259,9 +269,7 @@ mod tests {
     fn sst(view_id: &str, bytes: u64) -> SstViewDto {
         SstViewDto {
             view_id: view_id.to_string(),
-            sst_id: SstIdDto::Compacted {
-                ulid: view_id.to_string(),
-            },
+            ulid: view_id.to_string(),
             first_key: None,
             last_key: None,
             est_bytes: bytes,
@@ -359,7 +367,10 @@ mod tests {
         let a = manifest(
             1,
             vec![],
-            vec![run(1, vec![original.clone()]), run(2, vec![sst("other", 10)])],
+            vec![
+                run(1, vec![original.clone()]),
+                run(2, vec![sst("other", 10)]),
+            ],
         );
         let projection = |id: &str, start: &[u8], end: &[u8]| SstViewDto {
             view_id: id.to_string(),
@@ -394,7 +405,10 @@ mod tests {
         let summary = summarize_diff(&diff);
         assert_eq!(
             summary.runs_changed[0].added,
-            SstDeltaDto { count: 2, bytes: 30 }
+            SstDeltaDto {
+                count: 2,
+                bytes: 30
+            }
         );
     }
 
@@ -445,7 +459,10 @@ mod tests {
             }
         };
         let mut a = manifest(1, vec![], vec![]);
-        a.segments = vec![segment(vec![sst("s1", 10)], vec![run(5, vec![sst("x", 10)])])];
+        a.segments = vec![segment(
+            vec![sst("s1", 10)],
+            vec![run(5, vec![sst("x", 10)])],
+        )];
         let mut b = manifest(2, vec![], vec![]);
         b.segments = vec![segment(
             vec![sst("s1", 10), sst("s2", 20)],
@@ -471,10 +488,19 @@ mod tests {
         let b = manifest(
             2,
             vec![],
-            vec![run(1, vec![sst("x", 5), sst("z", 50)]), run(2, vec![sst("c", 40)])],
+            vec![
+                run(1, vec![sst("x", 5), sst("z", 50)]),
+                run(2, vec![sst("c", 40)]),
+            ],
         );
         let s = summarize_diff(&diff_manifests(&a, &b));
-        assert_eq!(s.l0_removed, SstDeltaDto { count: 2, bytes: 40 });
+        assert_eq!(
+            s.l0_removed,
+            SstDeltaDto {
+                count: 2,
+                bytes: 40
+            }
+        );
         assert_eq!(s.l0_added, SstDeltaDto { count: 0, bytes: 0 });
         assert_eq!(s.runs_added.len(), 1);
         assert_eq!(s.runs_added[0].id, 2);
@@ -483,7 +509,10 @@ mod tests {
             s.runs_changed[0],
             RunChangeSummaryDto {
                 id: 1,
-                added: SstDeltaDto { count: 1, bytes: 50 },
+                added: SstDeltaDto {
+                    count: 1,
+                    bytes: 50
+                },
                 removed: SstDeltaDto { count: 1, bytes: 5 },
             }
         );

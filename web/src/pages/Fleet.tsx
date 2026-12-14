@@ -1,7 +1,8 @@
 import { useState } from 'react'
 import { Link, Navigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
-import { dbUrl, rescanDbs, useDbs, useOverview } from '../api/client'
+import { rescanDbs, useDbs, useOverview } from '../api/client'
+import { dbUrl } from '../lib/dbroute'
 import type { DbInfoDto } from '../api/types'
 import { HelpTip } from '../components/HelpTip'
 import { Panel } from '../components/Panel'
@@ -34,7 +35,7 @@ function DbRow({ db }: { db: DbInfoDto }) {
       </td>
       <td className="py-2 pr-4">
         <Link
-          to={`/db/${db.store}`}
+          to={`/db/${encodeURIComponent(db.store)}`}
           className="rounded-full border border-ink-6 bg-surface-2 px-2 py-0.5 text-xs text-ink-3 hover:bg-surface-0"
         >
           {db.store}

@@ -1,10 +1,5 @@
 //! OpenAPI document for the REST API, served at `/api/openapi.json` with a
-//! reference UI at `/api/docs`. Handlers are annotated with their PUBLIC
-//! paths (`/api/dbs/{db}/…`); the registry's internal URI rewrite into the
-//! per-DB routers is invisible to clients and to this spec.
-//!
-//! Generate clients with any OpenAPI 3.1 generator, e.g.
-//! `npx openapi-typescript http://127.0.0.1:8333/api/openapi.json`.
+//! reference UI at `/api/docs`.
 
 use axum::response::Html;
 use axum::Json;
@@ -26,7 +21,6 @@ use utoipa::OpenApi;
         super::metrics::metrics,
         super::overview::overview,
         super::activity::list,
-        super::lsm::lsm,
         super::lsm::lsm_summary,
         super::lsm::level_slice,
         super::wal::wal,
@@ -58,10 +52,14 @@ use utoipa::OpenApi;
         (name = "search", description = "Cross-resource search"),
     )
 )]
-pub struct ApiDoc;
+struct ApiDoc;
+
+pub fn document() -> utoipa::openapi::OpenApi {
+    ApiDoc::openapi()
+}
 
 pub async fn spec() -> Json<utoipa::openapi::OpenApi> {
-    Json(ApiDoc::openapi())
+    Json(document())
 }
 
 /// Interactive API reference: a static page that renders the spec with
@@ -91,7 +89,7 @@ mod tests {
 
     #[test]
     fn spec_documents_every_route_and_serializes() {
-        let doc = ApiDoc::openapi();
+        let doc = document();
         let json = serde_json::to_value(&doc).unwrap();
         let paths = json["paths"].as_object().unwrap();
         for p in [
@@ -100,7 +98,6 @@ mod tests {
             "/metrics",
             "/api/dbs/{db}/overview",
             "/api/dbs/{db}/activity",
-            "/api/dbs/{db}/lsm",
             "/api/dbs/{db}/lsm/summary",
             "/api/dbs/{db}/lsm/level",
             "/api/dbs/{db}/wal",
@@ -120,6 +117,12 @@ mod tests {
         ] {
             assert!(paths.contains_key(p), "spec missing path {p}");
         }
+        let mut operations = std::collections::HashSet::new();
+        for path in paths.values() {
+            let id = path["get"]["operationId"].as_str().unwrap();
+            assert!(operations.insert(id), "duplicate OpenAPI operation id {id}");
+        }
+        assert!(!paths.contains_key("/api/dbs/{db}/lsm"));
         // Schemas referenced from responses must have been collected.
         let schemas = json["components"]["schemas"].as_object().unwrap();
         for s in [
@@ -132,6 +135,11 @@ mod tests {
             "SubcompactionDto",
         ] {
             assert!(schemas.contains_key(s), "spec missing schema {s}");
+        }
+        for name in ["SstViewDto", "OutputSstDto"] {
+            let fields = &schemas[name]["properties"];
+            assert_eq!(fields["ulid"]["type"], "string");
+            assert!(fields.get("sst_id").is_none());
         }
         let job = &schemas["CompactionDto"];
         let fields = job["properties"].as_object().unwrap();

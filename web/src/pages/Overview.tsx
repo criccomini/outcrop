@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
-import { useDbPath, useOverview } from '../api/client'
+import { useOverview } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import { GarbagePanel } from '../components/GarbagePanel'
 import { Stat } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'

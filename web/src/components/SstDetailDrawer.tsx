@@ -1,25 +1,8 @@
 import { useSst } from '../api/client'
-import { useEscape } from '../lib/escape'
+import { Drawer, Row, SectionTitle } from './Details'
 import { formatBytes, formatTime } from '../lib/format'
 import { KeyDisplay } from './KeyDisplay'
 import { QueryGate } from './QueryGate'
-
-function Row({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <div className="flex justify-between gap-4 py-1 text-sm">
-      <span className="shrink-0 text-ink-4">{label}</span>
-      <span className="min-w-0 break-all text-right text-ink-2">{children}</span>
-    </div>
-  )
-}
-
-function SectionTitle({ children }: { children: React.ReactNode }) {
-  return (
-    <h4 className="mt-4 mb-1 text-xs font-semibold uppercase tracking-wider text-ink-5">
-      {children}
-    </h4>
-  )
-}
 
 export function SstDetailDrawer({
   ulid,
@@ -29,22 +12,8 @@ export function SstDetailDrawer({
   onClose: () => void
 }) {
   const query = useSst(ulid)
-  useEscape(true, onClose)
   return (
-    <aside className="fixed inset-y-0 right-0 z-30 w-full max-w-[26rem] overflow-y-auto border-l border-ink-7 bg-surface-1 p-5 shadow-lg xl:top-14 xl:z-10">
-      <div className="flex items-start justify-between gap-2">
-        <div>
-          <h3 className="font-serif text-lg text-ink-1">SST</h3>
-          <div className="font-mono text-xs break-all text-ink-4">{ulid}</div>
-        </div>
-        <button
-          onClick={onClose}
-          className="rounded-md px-2 py-1 text-ink-4 hover:bg-surface-2 hover:text-ink-1"
-          aria-label="Close"
-        >
-          ✕
-        </button>
-      </div>
+    <Drawer title="SST" id={ulid} onClose={onClose}>
       <QueryGate query={query}>
         {(sst) => {
           const tombstonePct = sst.stats
@@ -96,8 +65,8 @@ export function SstDetailDrawer({
               )}
 
               <SectionTitle>
-                Block index ({sst.index.total_blocks.toLocaleString()} blocks
-                {sst.index.truncated ? ', truncated' : ''})
+                Block index ({sst.index.truncated && `first ${sst.index.blocks.length} of `}
+                {sst.index.total_blocks.toLocaleString()} blocks)
               </SectionTitle>
               <table className="w-full text-xs">
                 <thead>
@@ -107,7 +76,7 @@ export function SstDetailDrawer({
                   </tr>
                 </thead>
                 <tbody>
-                  {sst.index.blocks.slice(0, 200).map((b, i) => (
+                  {sst.index.blocks.map((b, i) => (
                     <tr key={b.offset} className="border-t border-ink-7/50">
                       <td className="py-0.5 pr-2 font-mono text-ink-4">
                         {b.offset.toLocaleString()}
@@ -127,15 +96,10 @@ export function SstDetailDrawer({
                   ))}
                 </tbody>
               </table>
-              {sst.index.blocks.length > 200 && (
-                <div className="mt-1 text-xs text-ink-5">
-                  Showing first 200 of {sst.index.blocks.length} fetched blocks.
-                </div>
-              )}
             </div>
           )
         }}
       </QueryGate>
-    </aside>
+    </Drawer>
   )
 }

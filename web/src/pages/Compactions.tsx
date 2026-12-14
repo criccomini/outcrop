@@ -1,44 +1,28 @@
-import { useState } from 'react'
-import { Link, useNavigate } from 'react-router-dom'
-import { useCompactions, useCompactorState, useDbPath } from '../api/client'
+import { Link } from 'react-router-dom'
+import { useCompactions } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import { JobCells, JobHeaders, jobColumns } from '../components/CompactionJobs'
 import { HelpTip } from '../components/HelpTip'
 import { Panel } from '../components/Panel'
+import { useVersionPicker } from '../components/VersionPicker'
 import { QueryGate } from '../components/QueryGate'
 
 export default function Compactions() {
-  const stateQuery = useCompactorState()
   const historyQuery = useCompactions()
-  const navigate = useNavigate()
   const dbPath = useDbPath()
-  // In pick order, capped at two: a third pick replaces the oldest one.
-  const [picked, setPicked] = useState<number[]>([])
-  // The diff itself is always oldest → newest.
-  const [a, b] = [...picked].sort((x, y) => x - y)
-
-  function toggle(id: number) {
-    setPicked((prev) =>
-      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev.slice(-1), id],
-    )
-  }
+  const { checkbox, diffButton } = useVersionPicker('compactions')
 
   return (
     <div>
       <div className="flex items-center justify-between gap-3">
         <h1 className="text-3xl">Compactions</h1>
         <div className="flex items-center gap-3">
-          {stateQuery.data?.compactions && (
+          {historyQuery.data?.[0] && (
             <span className="font-mono text-sm text-ink-4">
-              epoch {stateQuery.data.compactions.compactor_epoch}
+              epoch {historyQuery.data[0].compactor_epoch}
             </span>
           )}
-          <button
-            disabled={picked.length !== 2}
-            onClick={() => navigate(dbPath(`/compactions/diff?a=${a}&b=${b}`))}
-            className="rounded-md bg-accent px-4 py-1.5 text-sm font-medium text-white transition-colors hover:bg-accent-high disabled:cursor-not-allowed disabled:bg-ink-6"
-          >
-            Diff {picked.length === 2 ? `v${a} → v${b}` : 'two versions'}
-          </button>
+          {diffButton}
         </div>
       </div>
       <div className="mt-6">
@@ -73,12 +57,7 @@ export default function Compactions() {
                       <tbody key={vc.id} className="border-t border-ink-7/50">
                         <tr>
                           <td className="py-2 pr-2">
-                            <input
-                              type="checkbox"
-                              checked={picked.includes(vc.id)}
-                              onChange={() => toggle(vc.id)}
-                              className="accent-[#b26844]"
-                            />
+                            {checkbox(vc.id)}
                           </td>
                           <td colSpan={columns.labels.length} className="py-2">
                             <Link

@@ -1,31 +1,21 @@
-//! Demo traffic tool: the only code path in this crate that WRITES — the
-//! dashboard itself never does.
-//!
-//! `traffic` seeds a deterministic base LSM shape into a local-filesystem
-//! SlateDB when the demo DB doesn't exist yet (waves of writes, one explicit
-//! compaction pass, checkpoints), then simulates live traffic forever at a
-//! slowly varying rate with the embedded compactor and GC enabled, so the
-//! dashboard can be watched while the DB evolves.
-//!
-//! `--target-size` switches seeding to bulk mode: batched unthrottled
-//! writes with the embedded compactor running and explicit GC passes
-//! until the manifest's live bytes reach the target. Bulk seeding is
-//! resumable — progress is measured from the store, so re-running (with the
-//! same flags) tops the DB up rather than starting over.
+//! Local-only traffic generator, the dashboard's sole write path.
+//! A small demo compacts between deterministic write phases. With `--target-size`,
+//! bulk seeding resumes from the manifest's live bytes. Both can then run live traffic.
 
-use std::collections::HashSet;
+mod bulk;
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use slatedb::admin::{Admin, AdminBuilder};
 use slatedb::config::{
     CheckpointOptions, CompactionWorkerOptions, CompactorOptions, FlushOptions, FlushType,
-    GarbageCollectorDirectoryOptions, GarbageCollectorOptions, Settings,
+    GarbageCollectorOptions, Settings,
 };
 use slatedb::object_store::local::LocalFileSystem;
 use slatedb::object_store::ObjectStore;
 use slatedb::prefix_extractor::{PrefixExtractor, PrefixTarget};
-use slatedb::{Db, WriteBatch};
+use slatedb::Db;
 use tokio_util::sync::CancellationToken;
 
 #[derive(clap::Args, Debug)]
@@ -44,47 +34,14 @@ pub struct TrafficArgs {
     #[arg(long)]
     dbs: Option<usize>,
 
-    /// Seed waves when creating a fresh demo DB; each wave ends with a
-    /// flush (≈ one L0 SST)
-    #[arg(long, default_value_t = 12)]
-    waves: usize,
-
-    /// Keys written per seed wave
-    #[arg(long, default_value_t = 3000)]
-    keys_per_wave: usize,
-
-    /// Seconds to run the compactor between the seed write phases (0 to skip)
-    #[arg(long, default_value_t = 10)]
-    compact_secs: u64,
-
-    /// Average operations per second for the busiest DB; the others run at
-    /// a fraction of this, and every rate swings 20–100% on a slow cycle
-    #[arg(long, default_value_t = 150)]
-    rate: u64,
-
-    /// Seconds between short-lived checkpoints (0 disables)
-    #[arg(long, default_value_t = 120)]
-    checkpoint_secs: u64,
-
     /// Delete the entire --dir first, so the demo starts from scratch
     #[arg(long)]
     clean: bool,
 
-    /// Partition keys into N segments (RFC-0024) via a first-'/' prefix
-    /// extractor; keys become "t{seg}/user:{id}". Unset: each DB decides
-    /// randomly (but stably, by name) whether it's segmented, so the fleet
-    /// shows both shapes. 0 forces unsegmented everywhere. The extractor is
-    /// fixed at DB creation, so changes need fresh DBs — pair with --clean
+    /// Partition keys by prefix ("t{seg}/user:{id}"). Defaults to a stable
+    /// mix by DB name. Use 0 to disable. Changes require fresh DBs
     #[arg(long)]
     segments: Option<usize>,
-
-    /// Seed each DB up to this much live data (e.g. 50GiB; binary units,
-    /// KB == KiB) instead of the small demo shape. Bulk seeding writes
-    /// unthrottled batches and resumes with the same flags. Use only on
-    /// demo DBs without concurrent readers. Bulk compactor checkpoints
-    /// expire immediately to let GC reclaim replaced SSTs
-    #[arg(long, value_parser = parse_size)]
-    target_size: Option<u64>,
 
     /// Value size, fixed ("512") or a range ("4KiB..64KiB"). Default:
     /// 64..575 for the demo shape and the traffic phase, 4KiB..64KiB for
@@ -98,23 +55,51 @@ pub struct TrafficArgs {
     #[arg(long, value_parser = parse_size)]
     sst_bytes: Option<u64>,
 
-    /// Exit after seeding instead of simulating live traffic
+    /// Enable experimental incremental commits during sorted-run merges
     #[arg(long)]
+    incremental_compaction: bool,
+
+    /// Exit after seeding instead of simulating live traffic
+    #[arg(long, help_heading = "Seeding")]
     seed_only: bool,
 
     /// Seed without a WAL, halving bytes written (seeding only — the
     /// traffic phase keeps its WAL so the dashboard's WAL page has data)
-    #[arg(long)]
+    #[arg(long, help_heading = "Seeding")]
     no_wal: bool,
+
+    /// Seed waves when creating a fresh demo DB; each wave ends with a
+    /// flush (≈ one L0 SST)
+    #[arg(long, default_value_t = 12, help_heading = "Seeding")]
+    waves: usize,
+
+    /// Keys written per seed wave
+    #[arg(long, default_value_t = 3000, help_heading = "Seeding")]
+    keys_per_wave: usize,
+
+    /// Seconds to run the compactor between the seed write phases (0 to skip)
+    #[arg(long, default_value_t = 10, help_heading = "Seeding")]
+    compact_secs: u64,
+
+    /// Seed each DB to a live size such as 50GiB (binary units, KB == KiB).
+    /// Resumes with the same flags. Use only on demo DBs without concurrent
+    /// readers because bulk compactor checkpoints expire immediately
+    #[arg(long, value_parser = parse_size, help_heading = "Bulk seeding")]
+    target_size: Option<u64>,
 
     /// Pause bulk writes and collect garbage above this budget. Allow
     /// extra space for in-flight compactions and the WAL
-    #[arg(long, value_parser = parse_size, default_value = "32GiB")]
+    #[arg(long, value_parser = parse_size, default_value = "32GiB", help_heading = "Bulk seeding")]
     max_garbage: u64,
 
-    /// Enable experimental incremental commits during sorted-run merges
-    #[arg(long)]
-    incremental_compaction: bool,
+    /// Average operations per second for the busiest DB; the others run at
+    /// a fraction of this, and every rate swings 20–100% on a slow cycle
+    #[arg(long, default_value_t = 150, help_heading = "Live traffic")]
+    rate: u64,
+
+    /// Seconds between short-lived checkpoints (0 disables)
+    #[arg(long, default_value_t = 120, help_heading = "Live traffic")]
+    checkpoint_secs: u64,
 }
 
 /// Size like "1024", "128KiB" or "50gb" in bytes. Units are binary
@@ -204,10 +189,10 @@ fn shape_for(args: &TrafficArgs, db_path: &str) -> Shape {
         // 2× headroom over the keys the target needs, so random draws keep
         // finding fresh keys and live size can actually reach the target.
         Some(target) => {
-            let avg = ((values.min + values.max) / 2).max(1);
+            let avg = values.min + (values.max - values.min) / 2;
             (target / avg).saturating_mul(2).max(1)
         }
-        None => ((args.waves * args.keys_per_wave) as u64).max(1),
+        None => (args.waves.saturating_mul(args.keys_per_wave) as u64).max(1),
     };
     let key_width = (key_space.saturating_sub(1).max(1).ilog10() as usize + 1).max(8);
     let scatter_mask = key_space
@@ -234,11 +219,9 @@ fn db_segments(args: &TrafficArgs, db_path: &str) -> usize {
     if let Some(n) = args.segments {
         return n;
     }
-    let h = db_path
-        .bytes()
-        .fold(0xcbf29ce484222325u64, |h, b| {
-            (h ^ b as u64).wrapping_mul(0x100000001b3)
-        });
+    let h = db_path.bytes().fold(0xcbf29ce484222325u64, |h, b| {
+        (h ^ b as u64).wrapping_mul(0x100000001b3)
+    });
     if h % 2 == 0 {
         0
     } else {
@@ -277,108 +260,180 @@ impl Lcg {
     }
 }
 
-/// Key for logical id `k`: plain, or segment-prefixed when --segments is on.
-fn key_for(segments: usize, width: usize, k: u64) -> String {
-    if segments == 0 {
-        format!("user:{k:0width$}")
-    } else {
-        format!("t{:02}/user:{k:0width$}", k % segments as u64)
-    }
-}
-
-fn apply_segments(builder: slatedb::DbBuilder<String>, segments: usize) -> slatedb::DbBuilder<String> {
-    if segments == 0 {
-        builder
-    } else {
-        builder.with_segment_extractor(Arc::new(FirstSlashExtractor))
-    }
-}
-
-async fn open_seed_db(
-    path: &str,
-    shape: &Shape,
-    no_wal: bool,
-    store: Arc<dyn ObjectStore>,
-) -> anyhow::Result<Db> {
-    let settings = Settings {
-        // Small L0 SSTs so a modest amount of data produces a real tree.
-        l0_sst_size_bytes: shape.sst_bytes as usize,
-        wal_enabled: !no_wal,
-        // The seed path creates deterministic L0s by flushing explicitly at
-        // wave boundaries. Letting the 100ms background flusher run would
-        // fragment each wave into a burst of tiny L0 SSTs.
-        flush_interval: None,
-        // Filter every SST regardless of key count so the dashboard's SST
-        // drawer has bloom filters to show.
-        min_filter_keys: 0,
-        // The default Db runs an embedded compactor and GC. Disable both:
-        // seed compaction is run explicitly between the write phases, so the
-        // base LSM shape (fresh L0 SSTs on top of sorted runs) is
-        // deterministic instead of racing the embedded compactor, and
-        // close() doesn't have to wind down mid-flight background work.
-        compactor_options: None,
-        garbage_collector_options: None,
-        // With no compactor draining L0, the default cap (l0_max_ssts: 8)
-        // would stall flushes — including the final flush inside close() —
-        // as soon as L0 fills, hanging the seeder. Lift it well above what
-        // the write phases can produce.
-        l0_max_ssts: 256,
-        l0_max_ssts_per_key: 256,
-        ..Settings::default()
-    };
-    let builder = Db::builder(path.to_string(), store).with_settings(settings);
-    Ok(apply_segments(builder, shape.segments).build().await?)
-}
-
-/// Poll frequently during seeding so the writer can keep flushing L0.
-fn seed_compactor_options(shape: &Shape, incremental: bool) -> CompactorOptions {
-    CompactorOptions {
-        poll_interval: Duration::from_millis(500),
-        enable_experimental_incremental_compaction: incremental,
-        worker: Some(CompactionWorkerOptions {
-            max_sst_size: shape.sst_bytes as usize,
-            min_filter_keys: 0,
-            compactions_poll_interval: Duration::from_millis(500),
-            ..CompactionWorkerOptions::default()
-        }),
-        ..CompactorOptions::default()
-    }
-}
-
-fn bulk_settings(shape: &Shape, args: &TrafficArgs) -> Settings {
-    let mut compactor = seed_compactor_options(shape, args.incremental_compaction);
-    // Only the bulk writer is using this DB. No concurrent reads need
-    // replaced files after a commit, even on the final GC pass at close.
-    compactor.checkpoint_lifetime = Duration::ZERO;
-    if args.incremental_compaction {
-        if let Some(worker) = &mut compactor.worker {
-            worker.heartbeat_interval = Duration::from_millis(500);
+impl Shape {
+    fn key(&self, k: u64) -> String {
+        let width = self.key_width;
+        if self.segments == 0 {
+            format!("user:{k:0width$}")
+        } else {
+            format!("t{:02}/user:{k:0width$}", k % self.segments as u64)
         }
     }
-    Settings {
-        l0_sst_size_bytes: shape.sst_bytes as usize,
-        min_filter_keys: 0,
-        flush_interval: Some(Duration::from_secs(1)),
-        wal_enabled: !args.no_wal,
-        // Backpressure when the compactor falls behind the bulk writer.
-        l0_max_ssts: 64,
-        l0_max_ssts_per_key: 64,
-        // Only the drain loop and final cleanup should run GC.
-        garbage_collector_options: None,
-        compactor_options: Some(compactor),
-        ..Settings::default()
-    }
 }
 
-async fn open_bulk_db(
-    path: &str,
-    shape: &Shape,
-    args: &TrafficArgs,
+fn repeated_value(tag: &str, len: usize) -> Vec<u8> {
+    tag.bytes().cycle().take(len).collect()
+}
+
+// Flush all the way to L0. A WAL flush alone won't advance the manifest.
+async fn flush_memtable(db: &Db) -> anyhow::Result<()> {
+    db.flush_with_options(FlushOptions {
+        flush_type: FlushType::MemTable,
+    })
+    .await?;
+    Ok(())
+}
+
+struct DemoDb<'a> {
+    args: &'a TrafficArgs,
+    path: &'a str,
     store: Arc<dyn ObjectStore>,
-) -> anyhow::Result<Db> {
-    let settings = bulk_settings(shape, args);
-    let builder = Db::builder(path.to_string(), store).with_settings(settings);
-    Ok(apply_segments(builder, shape.segments).build().await?)
+    admin: Admin,
+    shape: Shape,
+}
+
+impl<'a> DemoDb<'a> {
+    fn new(args: &'a TrafficArgs, path: &'a str, store: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            args,
+            path,
+            admin: AdminBuilder::new(path.to_owned(), store.clone()).build(),
+            store,
+            shape: shape_for(args, path),
+        }
+    }
+
+    async fn open(&self, settings: Settings) -> anyhow::Result<Db> {
+        let mut builder =
+            Db::builder(self.path.to_owned(), self.store.clone()).with_settings(settings);
+        if self.shape.segments > 0 {
+            builder = builder.with_segment_extractor(Arc::new(FirstSlashExtractor));
+        }
+        Ok(builder.build().await?)
+    }
+
+    async fn checkpoint(&self, name: &str, lifetime: Option<Duration>) -> anyhow::Result<()> {
+        let result = self
+            .admin
+            .create_detached_checkpoint(&CheckpointOptions {
+                lifetime,
+                source: None,
+                name: Some(name.to_owned()),
+            })
+            .await?;
+        println!(
+            "[{}] created checkpoint '{name}' ({})",
+            self.path, result.id
+        );
+        Ok(())
+    }
+
+    fn seed_compactor(&self) -> CompactorOptions {
+        let poll_interval = Duration::from_millis(500);
+        let mut worker = CompactionWorkerOptions {
+            max_sst_size: self.shape.sst_bytes as usize,
+            min_filter_keys: 0,
+            compactions_poll_interval: poll_interval,
+            ..CompactionWorkerOptions::default()
+        };
+        let mut options = CompactorOptions {
+            poll_interval,
+            enable_experimental_incremental_compaction: self.args.incremental_compaction,
+            ..CompactorOptions::default()
+        };
+        // Only bulk seeding assumes exclusive access and reclaims replaced files immediately.
+        if self.args.target_size.is_some() {
+            options.checkpoint_lifetime = Duration::ZERO;
+            if self.args.incremental_compaction {
+                worker.heartbeat_interval = poll_interval;
+            }
+        }
+        options.worker = Some(worker);
+        options
+    }
+
+    fn seed_settings(&self) -> Settings {
+        // Small demos flush explicitly at wave boundaries and compact between phases.
+        // Bulk writes use background compaction and a lower cap for backpressure.
+        let bulk = self.args.target_size.is_some();
+        let l0_limit = if bulk { 64 } else { 256 };
+        Settings {
+            l0_sst_size_bytes: self.shape.sst_bytes as usize,
+            wal_enabled: !self.args.no_wal,
+            flush_interval: bulk.then_some(Duration::from_secs(1)),
+            min_filter_keys: 0,
+            compactor_options: bulk.then(|| self.seed_compactor()),
+            garbage_collector_options: None,
+            l0_max_ssts: l0_limit,
+            l0_max_ssts_per_key: l0_limit,
+            ..Settings::default()
+        }
+    }
+
+    async fn seed_waves(&self) -> anyhow::Result<()> {
+        let args = self.args;
+        let path = self.path;
+        let shape = &self.shape;
+        let mut rng = Lcg(42);
+        let (mut written, mut deleted) = (0u64, 0u64);
+        let midway = args.waves - args.waves.div_ceil(3);
+        println!(
+            "[{path}] seeding {} waves x {} keys into {}/{path} ...",
+            args.waves, args.keys_per_wave, args.dir
+        );
+
+        // Close before compacting to avoid fencing a running writer. Reopen to
+        // leave the final waves of fresh L0s on top of the sorted runs.
+        for (phase, waves) in [0..midway, midway..args.waves].into_iter().enumerate() {
+            let db = self.open(self.seed_settings()).await?;
+            for wave in waves {
+                for _ in 0..args.keys_per_wave {
+                    let k = rng.next() % shape.key_space;
+                    let key = shape.key(k);
+                    if rng.next().is_multiple_of(10) && written > 0 {
+                        db.delete(&key).await?;
+                        deleted += 1;
+                    } else {
+                        let len = shape.values.sample(&mut rng);
+                        let value = repeated_value(&format!("v{wave}:{key}:"), len);
+                        db.put(&key, &value).await?;
+                        written += 1;
+                    }
+                }
+                flush_memtable(&db).await?;
+                println!("[{path}] wave {}/{} flushed", wave + 1, args.waves);
+            }
+            db.close().await?;
+            if phase == 0 {
+                self.checkpoint("demo-midway", Some(Duration::from_secs(7 * 24 * 3600)))
+                    .await?;
+                if args.compact_secs > 0 {
+                    self.compact().await;
+                }
+            }
+        }
+        println!("[{path}] seeded {written} puts, {deleted} deletes");
+        self.checkpoint("demo-final", None).await
+    }
+
+    async fn compact(&self) {
+        let path = self.path;
+        let secs = self.args.compact_secs;
+        println!("[{path}] running compactor for {secs}s ...");
+        let token = CancellationToken::new();
+        let (result, ()) = tokio::join!(
+            self.admin
+                .run_compactor_with_options(token.clone(), self.seed_compactor()),
+            async {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                token.cancel();
+            }
+        );
+        match result {
+            Ok(()) => println!("[{path}] compactor finished"),
+            Err(e) => println!("[{path}] compactor exited with: {e}"),
+        }
+    }
 }
 
 fn traffic_gc_options() -> GarbageCollectorOptions {
@@ -438,421 +493,6 @@ fn traffic_settings(args: &TrafficArgs) -> Settings {
     }
 }
 
-async fn open_traffic_db(
-    path: &str,
-    segments: usize,
-    args: &TrafficArgs,
-    store: Arc<dyn ObjectStore>,
-) -> anyhow::Result<Db> {
-    let builder = Db::builder(path.to_string(), store).with_settings(traffic_settings(args));
-    Ok(apply_segments(builder, segments).build().await?)
-}
-
-async fn write_waves(
-    db: &Db,
-    tag: &str,
-    waves: std::ops::Range<usize>,
-    shape: &Shape,
-    args: &TrafficArgs,
-    rng: &mut Lcg,
-    written: &mut u64,
-    deleted: &mut u64,
-) -> anyhow::Result<()> {
-    // Writes return before durability. Flush once per wave instead of
-    // waiting on each write handle at the WAL flush interval.
-    for wave in waves {
-        for _ in 0..args.keys_per_wave {
-            let k = rng.next() % shape.key_space;
-            let key = key_for(shape.segments, shape.key_width, k);
-            if rng.next() % 10 == 0 && *written > 0 {
-                db.delete(&key).await?;
-                *deleted += 1;
-            } else {
-                let len = shape.values.sample(rng);
-                let value = format!("v{wave}:{key}:")
-                    .into_bytes()
-                    .into_iter()
-                    .cycle()
-                    .take(len)
-                    .collect::<Vec<u8>>();
-                db.put(&key, &value).await?;
-                *written += 1;
-            }
-        }
-        db.flush_with_options(FlushOptions {
-            flush_type: FlushType::MemTable,
-        })
-        .await?;
-        println!("[{tag}] wave {}/{} flushed", wave + 1, args.waves);
-    }
-    Ok(())
-}
-
-async fn create_checkpoint(
-    path: &str,
-    store: Arc<dyn ObjectStore>,
-    name: &str,
-    lifetime: Option<Duration>,
-) -> anyhow::Result<()> {
-    let admin = AdminBuilder::new(path.to_string(), store).build();
-    let result = admin
-        .create_detached_checkpoint(&CheckpointOptions {
-            lifetime,
-            source: None,
-            name: Some(name.to_string()),
-        })
-        .await?;
-    println!("created checkpoint '{name}' ({})", result.id);
-    Ok(())
-}
-
-/// One-shot deterministic base: two write phases around an explicit
-/// compaction pass, with named checkpoints.
-async fn seed_base(
-    args: &TrafficArgs,
-    db_path: &str,
-    shape: &Shape,
-    store: Arc<dyn ObjectStore>,
-) -> anyhow::Result<()> {
-    let mut rng = Lcg(42);
-    let mut written: u64 = 0;
-    let mut deleted: u64 = 0;
-    let phase1_waves = (args.waves * 2) / 3;
-
-    println!(
-        "[{db_path}] seeding {} waves x {} keys into {}/{db_path} ...",
-        args.waves, args.keys_per_wave, args.dir
-    );
-
-    // Phase 1: bulk of the data, then a named checkpoint.
-    let db = open_seed_db(db_path, shape, args.no_wal, store.clone()).await?;
-    write_waves(&db, db_path, 0..phase1_waves, shape, args, &mut rng, &mut written, &mut deleted)
-        .await?;
-    db.close().await?;
-    create_checkpoint(
-        db_path,
-        store.clone(),
-        "demo-midway",
-        Some(Duration::from_secs(7 * 24 * 3600)),
-    )
-    .await?;
-
-    // Phase 2: compact phase-1 L0 into sorted runs. Run between the write
-    // phases so phase 3's L0 SSTs survive; the writer is closed first since
-    // a second compactor would fence an open Db's embedded one (and with it
-    // the whole Db handle).
-    if args.compact_secs > 0 {
-        println!("[{db_path}] running compactor for {}s ...", args.compact_secs);
-        let admin = AdminBuilder::new(db_path.to_string(), store.clone()).build();
-        let token = CancellationToken::new();
-        let stop = token.clone();
-        let compactor_options = seed_compactor_options(shape, args.incremental_compaction);
-        let handle = tokio::spawn(async move {
-            admin
-                .run_compactor_with_options(token, compactor_options)
-                .await
-        });
-        tokio::time::sleep(Duration::from_secs(args.compact_secs)).await;
-        stop.cancel();
-        match handle.await? {
-            Ok(()) => println!("[{db_path}] compactor finished"),
-            Err(e) => println!("[{db_path}] compactor exited with: {e}"),
-        }
-    }
-
-    // Phase 3: reopen (bumps writer epoch) and leave fresh L0 SSTs stacked
-    // on top of the sorted runs.
-    let db = open_seed_db(db_path, shape, args.no_wal, store.clone()).await?;
-    write_waves(
-        &db,
-        db_path,
-        phase1_waves..args.waves,
-        shape,
-        args,
-        &mut rng,
-        &mut written,
-        &mut deleted,
-    )
-    .await?;
-    db.close().await?;
-    println!("[{db_path}] seeded {written} puts, {deleted} deletes");
-
-    create_checkpoint(db_path, store.clone(), "demo-final", None).await?;
-    Ok(())
-}
-
-/// Bytes written between live-size re-measurements and progress lines.
-const BULK_TRANCHE_BYTES: u64 = 256 << 20;
-/// WriteBatch granularity: large enough to amortize the write channel,
-/// small enough to stay responsive to Ctrl-C and backpressure.
-const BULK_BATCH_BYTES: usize = 4 << 20;
-const BULK_BATCH_MAX_ENTRIES: usize = 4096;
-
-/// Live data bytes in the latest manifest, counting each physical file
-/// once across all projections and segments. This is what bulk seeding
-/// measures progress against — garbage awaiting GC doesn't inflate it, so
-/// resuming after an interruption (or a re-run with a higher target) tops
-/// the DB up correctly.
-async fn live_bytes(admin: &Admin) -> anyhow::Result<u64> {
-    let Some(m) = admin.read_manifest(None).await? else {
-        return Ok(0);
-    };
-    let mut seen = HashSet::new();
-    Ok(m.all_sst_views()
-        .filter(|v| seen.insert(v.sst.id))
-        .map(|v| v.estimate_size())
-        .sum())
-}
-
-/// Whether any compaction is currently in flight, per the compactions
-/// file. One small GET.
-async fn compactor_busy(admin: &Admin) -> bool {
-    match admin.read_compactions(None).await {
-        Ok(Some(vc)) => vc.recent_compactions().any(|c| c.active()),
-        _ => false,
-    }
-}
-
-/// Total bytes stored under the DB's prefix — live data plus WAL plus
-/// not-yet-collected garbage. One LIST; cheap on the local stores bulk
-/// seeding targets.
-async fn stored_bytes(store: &dyn ObjectStore, db_path: &str) -> anyhow::Result<u64> {
-    use futures::TryStreamExt;
-    let prefix = slatedb::object_store::path::Path::from(db_path);
-    let mut stream = store.list(Some(&prefix));
-    let mut total = 0u64;
-    while let Some(meta) = stream.try_next().await? {
-        total += meta.size;
-    }
-    Ok(total)
-}
-
-fn fmt_bytes(b: u64) -> String {
-    if b < 1024 {
-        return format!("{b}B");
-    }
-    for (name, size) in [
-        ("TiB", 1u64 << 40),
-        ("GiB", 1 << 30),
-        ("MiB", 1 << 20),
-        ("KiB", 1 << 10),
-    ] {
-        if b >= size {
-            return format!("{:.1}{name}", b as f64 / size as f64);
-        }
-    }
-    unreachable!()
-}
-
-/// Bulk value: tagged with the key for provenance in the SST drawer, then
-/// LCG-filled so sizes stay honest even if compression is ever enabled.
-fn bulk_value(rng: &mut Lcg, key: &str, len: usize) -> Vec<u8> {
-    let mut v = Vec::with_capacity(len + 8);
-    v.extend_from_slice(format!("t:{key}:").as_bytes());
-    v.truncate(len);
-    while v.len() < len {
-        v.extend_from_slice(&rng.next().to_le_bytes());
-    }
-    v.truncate(len);
-    v
-}
-
-/// Unthrottled batched writes until the manifest's live bytes reach
-/// `target`. The embedded compactor runs throughout, with explicit GC
-/// passes at the garbage budget and after the final flush.
-async fn bulk_seed(
-    args: &TrafficArgs,
-    db_path: &str,
-    shape: &Shape,
-    target: u64,
-    store: Arc<dyn ObjectStore>,
-    token: &CancellationToken,
-) -> anyhow::Result<()> {
-    let admin = AdminBuilder::new(db_path.to_string(), store.clone()).build();
-    let mut live = live_bytes(&admin).await?;
-    if live >= target {
-        println!(
-            "[{db_path}] bulk target already met ({} live ≥ {})",
-            fmt_bytes(live),
-            fmt_bytes(target)
-        );
-        // A resumed seed may still have garbage from an interrupted run.
-        println!("[{db_path}] collecting leftover seed garbage (one GC pass) ...");
-        collect_seed_garbage(db_path, store).await?;
-        return Ok(());
-    }
-    println!(
-        "[{db_path}] bulk-seeding to {} (values {}..{}, SSTs ~{}, {} keys, wal {}) — \
-         compaction and the WAL need transient extra disk until GC catches up",
-        fmt_bytes(target),
-        fmt_bytes(shape.values.min),
-        fmt_bytes(shape.values.max),
-        fmt_bytes(shape.sst_bytes),
-        shape.key_space,
-        if args.no_wal { "off" } else { "on" },
-    );
-
-    let db = open_bulk_db(db_path, shape, args, store.clone()).await?;
-    let mut rng = Lcg(42);
-    let started = Instant::now();
-    let mut written = 0u64;
-    let mut interrupted = false;
-    'seeding: while live < target {
-        let tranche_cap = BULK_TRANCHE_BYTES.min(target - live);
-        let mut tranche = 0u64;
-        while tranche < tranche_cap {
-            if token.is_cancelled() {
-                interrupted = true;
-                break 'seeding;
-            }
-            let mut batch = WriteBatch::new();
-            let mut batch_bytes = 0usize;
-            let mut entries = 0usize;
-            while batch_bytes < BULK_BATCH_BYTES && entries < BULK_BATCH_MAX_ENTRIES {
-                let k = rng.next() % shape.key_space;
-                let key = key_for(shape.segments, shape.key_width, k);
-                let len = shape.values.sample(&mut rng);
-                let value = bulk_value(&mut rng, &key, len);
-                batch_bytes += key.len() + value.len();
-                batch.put(key, value);
-                entries += 1;
-            }
-            db.write(batch).await?;
-            tranche += batch_bytes as u64;
-        }
-        written += tranche;
-        // Flush the MEMTABLE, not the WAL: live size is measured from the
-        // manifest, which only advances when memtables land in L0. With
-        // the default WAL flush, up to max_unflushed_bytes of accepted
-        // writes would be invisible to the measurement and the loop would
-        // overshoot the target by that much.
-        db.flush_with_options(FlushOptions {
-            flush_type: FlushType::MemTable,
-        })
-        .await?;
-        live = live_bytes(&admin).await?;
-        let garbage = stored_bytes(store.as_ref(), db_path)
-            .await?
-            .saturating_sub(live);
-        let mb_s = written as f64 / 1e6 / started.elapsed().as_secs_f64().max(0.001);
-        println!(
-            "[{db_path}] bulk: {} / {} live · {} written · {} garbage · {mb_s:.0} MB/s",
-            fmt_bytes(live),
-            fmt_bytes(target),
-            fmt_bytes(written),
-            fmt_bytes(garbage),
-        );
-
-        // Drain at the budget and aim for half to avoid thrashing.
-        if garbage > args.max_garbage {
-            println!(
-                "[{db_path}] pausing writes: {} garbage > {} budget — collecting to {}",
-                fmt_bytes(garbage),
-                fmt_bytes(args.max_garbage),
-                fmt_bytes(args.max_garbage / 2),
-            );
-            let mut prev_garbage = u64::MAX;
-            loop {
-                if token.is_cancelled() {
-                    interrupted = true;
-                    break 'seeding;
-                }
-                collect_seed_garbage(db_path, store.clone()).await?;
-                live = live_bytes(&admin).await?;
-                let garbage = stored_bytes(store.as_ref(), db_path)
-                    .await?
-                    .saturating_sub(live);
-                if garbage <= args.max_garbage / 2 {
-                    println!(
-                        "[{db_path}] resuming writes ({} garbage)",
-                        fmt_bytes(garbage)
-                    );
-                    break;
-                }
-                // A drain can't always reach the threshold: the GC never
-                // deletes SSTs newer than the last finished compaction
-                // (its watermark), and once the compactor goes idle with
-                // writes paused, no newer compaction can advance it —
-                // waiting longer changes nothing. Resume; the next pause
-                // collects this tail. While merges are still in flight,
-                // keep waiting: each one that finishes advances the
-                // watermark and unlocks more.
-                if garbage >= prev_garbage && !compactor_busy(&admin).await {
-                    println!(
-                        "[{db_path}] resuming writes ({} garbage; the rest unlocks once \
-                         new compactions advance the GC watermark)",
-                        fmt_bytes(garbage)
-                    );
-                    break;
-                }
-                prev_garbage = garbage;
-                println!(
-                    "[{db_path}] draining: {} garbage (resume ≤ {})",
-                    fmt_bytes(garbage),
-                    fmt_bytes(args.max_garbage / 2),
-                );
-                tokio::time::sleep(Duration::from_secs(2)).await;
-            }
-        }
-    }
-    println!("[{db_path}] closing (final flush, compactor wind-down) ...");
-    db.close().await?;
-    if interrupted {
-        println!(
-            "[{db_path}] bulk seed interrupted at {} / {} — re-run to resume",
-            fmt_bytes(live),
-            fmt_bytes(target)
-        );
-        return Ok(());
-    }
-    // Collect the last wave of replaced files before pinning the result.
-    println!("[{db_path}] collecting seed garbage (one GC pass) ...");
-    collect_seed_garbage(db_path, store.clone()).await?;
-    if written > 0 {
-        create_checkpoint(
-            db_path,
-            store,
-            "bulk-final",
-            Some(Duration::from_secs(24 * 3600)),
-        )
-        .await?;
-    }
-    let final_live = live_bytes(&admin).await?;
-    println!(
-        "[{db_path}] bulk seed complete: {} live",
-        fmt_bytes(final_live)
-    );
-    Ok(())
-}
-
-/// One aggressive GC pass. The compaction watermark and newest-L0
-/// barriers protect in-flight data. Honor existing checkpoints and keep
-/// the default minimum age for manifest and compaction history.
-async fn collect_seed_garbage(db_path: &str, store: Arc<dyn ObjectStore>) -> anyhow::Result<()> {
-    let dir_opts = |min_age| {
-        Some(GarbageCollectorDirectoryOptions {
-            interval: None,
-            min_age,
-            dry_run: false,
-        })
-    };
-    let admin = AdminBuilder::new(db_path.to_string(), store).build();
-    admin
-        .run_gc_once(GarbageCollectorOptions {
-            manifest_options: dir_opts(Duration::from_secs(300)),
-            wal_options: dir_opts(Duration::ZERO),
-            wal_fence_options: None,
-            compacted_options: dir_opts(Duration::ZERO),
-            compactions_options: dir_opts(Duration::from_secs(300)),
-            detach_options: None,
-            metric_level: None,
-            boundary_files_enabled: false,
-            object_store_max_retries: None,
-        })
-        .await?;
-    Ok(())
-}
-
 /// Per-DB rate factors so the fleet looks heterogeneous in the dashboard.
 const RATE_FACTORS: [f64; 3] = [1.0, 0.45, 0.2];
 
@@ -875,7 +515,8 @@ async fn run_one(
     store: Arc<dyn ObjectStore>,
     token: CancellationToken,
 ) -> anyhow::Result<()> {
-    let shape = shape_for(&args, &db_path);
+    let demo = DemoDb::new(&args, &db_path, store);
+    let shape = &demo.shape;
     let segments = shape.segments;
     println!(
         "[{db_path}] {}",
@@ -887,17 +528,11 @@ async fn run_one(
     );
 
     match args.target_size {
-        // Bulk mode self-checks against the target, so it always runs:
-        // that's what makes interrupted or grown targets resumable.
-        Some(target) => bulk_seed(&args, &db_path, &shape, target, store.clone(), &token).await?,
-        None => {
-            let db_dir = std::path::Path::new(&args.dir).join(&db_path);
-            if db_dir.exists() {
-                println!("[{db_path}] found existing demo DB — skipping seed");
-            } else {
-                seed_base(&args, &db_path, &shape, store.clone()).await?;
-            }
+        Some(target) => demo.seed_bulk(target, &token).await?,
+        None if std::path::Path::new(&args.dir).join(&db_path).exists() => {
+            println!("[{db_path}] found existing demo DB — skipping seed");
         }
+        None => demo.seed_waves().await?,
     }
     if args.seed_only || token.is_cancelled() {
         return Ok(());
@@ -907,7 +542,7 @@ async fn run_one(
     // Stagger the sine phase per DB so the fleet doesn't move in lockstep.
     let phase_offset = (idx as f64) * 60.0;
 
-    let db = open_traffic_db(&db_path, segments, &args, store.clone()).await?;
+    let db = demo.open(traffic_settings(&args)).await?;
     // The seed drew from dense ids [0, seeded); traffic inserts scatter
     // from index `seeded` upward so they rarely collide with it.
     let seeded = shape.key_space;
@@ -915,9 +550,7 @@ async fn run_one(
     let mut inserted: u64 = 0;
     let mut rng = Lcg(0xC0FFEE + idx as u64);
 
-    println!(
-        "[{db_path}] simulating ~{rate:.0} ops/s (swings 20–100% on a 4m cycle)"
-    );
+    println!("[{db_path}] simulating ~{rate:.0} ops/s (swings 20–100% on a 4m cycle)");
 
     let started = Instant::now();
     let mut tick = tokio::time::interval(Duration::from_millis(100));
@@ -955,26 +588,19 @@ async fn run_one(
             if roll == 0 && puts > 0 {
                 // 10% deletes of a random existing key.
                 let k = existing(rng.next(), inserted);
-                db.delete(key_for(segments, shape.key_width, k)).await?;
+                db.delete(shape.key(k)).await?;
                 deletes += 1;
             } else {
                 // 20% inserts of fresh keys, 70% updates of existing ones.
-                // No keys yet (--waves 0 / --keys-per-wave 0 seed nothing):
-                // fall back to an insert instead of a modulo-by-zero.
-                let k = if roll <= 2 || seeded + inserted == 0 {
+                let k = if roll <= 2 {
                     inserted += 1;
                     scatter(seeded + inserted - 1, shape.scatter_mask)
                 } else {
                     existing(rng.next(), inserted)
                 };
-                let key = key_for(segments, shape.key_width, k);
+                let key = shape.key(k);
                 let len = churn_values.sample(&mut rng);
-                let value = format!("t:{key}:")
-                    .into_bytes()
-                    .into_iter()
-                    .cycle()
-                    .take(len)
-                    .collect::<Vec<u8>>();
+                let value = repeated_value(&format!("t:{key}:"), len);
                 db.put(&key, &value).await?;
                 puts += 1;
             }
@@ -989,14 +615,7 @@ async fn run_one(
             let name = format!("traffic-{checkpoint_n}");
             // Best-effort: a manifest CAS race with the writer or compactor
             // shouldn't kill the simulation.
-            if let Err(e) = create_checkpoint(
-                &db_path,
-                store.clone(),
-                &name,
-                Some(Duration::from_secs(300)),
-            )
-            .await
-            {
+            if let Err(e) = demo.checkpoint(&name, Some(Duration::from_secs(300))).await {
                 println!("[{db_path}] checkpoint '{name}' failed (continuing): {e}");
             }
         }
@@ -1141,25 +760,67 @@ mod tests {
     }
 
     fn args_with(target_size: Option<u64>) -> TrafficArgs {
+        use clap::{Args, FromArgMatches};
+        let matches = TrafficArgs::augment_args(clap::Command::new("traffic")).get_matches_from([
+            "traffic",
+            "--segments",
+            "0",
+        ]);
         TrafficArgs {
-            dir: "./demo-data".to_string(),
-            path: "demo-db".to_string(),
-            dbs: None,
-            waves: 12,
-            keys_per_wave: 3000,
-            compact_secs: 10,
-            rate: 150,
-            checkpoint_secs: 120,
-            clean: false,
-            segments: Some(0),
             target_size,
-            value_bytes: None,
-            sst_bytes: None,
-            seed_only: false,
-            no_wal: false,
-            max_garbage: 32 << 30,
-            incremental_compaction: false,
+            ..TrafficArgs::from_arg_matches(&matches).unwrap()
         }
+    }
+
+    fn test_db(args: &TrafficArgs) -> DemoDb<'_> {
+        DemoDb::new(
+            args,
+            "demo-db",
+            Arc::new(slatedb::object_store::memory::InMemory::new()),
+        )
+    }
+
+    #[tokio::test]
+    async fn waves_pin_midway_and_final_manifests() -> anyhow::Result<()> {
+        let args = TrafficArgs {
+            waves: 3,
+            keys_per_wave: 5,
+            compact_secs: 0,
+            segments: Some(2),
+            no_wal: true,
+            ..args_with(None)
+        };
+        let demo = test_db(&args);
+        let settings = demo.seed_settings();
+        assert!(!settings.wal_enabled);
+        assert!(settings.flush_interval.is_none());
+        assert!(settings.compactor_options.is_none());
+        assert_eq!(
+            demo.seed_compactor().checkpoint_lifetime,
+            CompactorOptions::default().checkpoint_lifetime
+        );
+        demo.seed_waves().await?;
+        let manifest = demo.admin.read_manifest(None).await?.unwrap();
+        let checkpoints = manifest.checkpoints();
+        assert_eq!(checkpoints.len(), 2);
+        let midway = checkpoints
+            .iter()
+            .find(|c| c.name.as_deref() == Some("demo-midway"))
+            .unwrap();
+        let last = checkpoints
+            .iter()
+            .find(|c| c.name.as_deref() == Some("demo-final"))
+            .unwrap();
+        assert!(midway.manifest_id < last.manifest_id);
+        assert!(midway.expire_time.is_some());
+        assert!(last.expire_time.is_none());
+        assert!(!manifest.segments().is_empty());
+        let totals = crate::convert::manifest_totals(&manifest);
+        assert_eq!(totals.sst_count, manifest.all_sst_views().count());
+        assert_eq!(totals.l0_count, totals.sst_count);
+        assert_eq!(totals.l0_bytes, totals.est_total_bytes);
+        assert!(totals.l0_bytes > 0);
+        Ok(())
     }
 
     #[test]
@@ -1168,8 +829,7 @@ mod tests {
         for incremental in [false, true] {
             let mut args = args_with(Some(1 << 30));
             args.incremental_compaction = incremental;
-            let shape = shape_for(&args, "demo-db");
-            let bulk = bulk_settings(&shape, &args);
+            let bulk = test_db(&args).seed_settings();
             assert!(bulk.garbage_collector_options.is_none());
             let compactor = bulk.compactor_options.unwrap();
             assert_eq!(
@@ -1197,32 +857,22 @@ mod tests {
 
     #[tokio::test]
     async fn bulk_gc_expires_short_pins_and_preserves_named_checkpoints() -> anyhow::Result<()> {
-        let store = Arc::new(slatedb::object_store::memory::InMemory::new());
         let args = args_with(Some(1 << 30));
-        let shape = shape_for(&args, "demo-db");
-        let db = open_bulk_db("demo-db", &shape, &args, store.clone()).await?;
+        let demo = test_db(&args);
+        let db = demo.open(demo.seed_settings()).await?;
         db.close().await?;
-        let admin = AdminBuilder::new("demo-db", store.clone()).build();
-        create_checkpoint(
-            "demo-db",
-            store.clone(),
-            "keep",
-            Some(Duration::from_secs(60)),
-        )
-        .await?;
-        let lifetime = bulk_settings(&shape, &args)
-            .compactor_options
-            .unwrap()
-            .checkpoint_lifetime;
-        admin
+        demo.checkpoint("keep", Some(Duration::from_secs(60)))
+            .await?;
+        let lifetime = demo.seed_compactor().checkpoint_lifetime;
+        demo.admin
             .create_detached_checkpoint(&CheckpointOptions {
                 lifetime: Some(lifetime),
                 source: None,
                 name: None,
             })
             .await?;
-        collect_seed_garbage("demo-db", store).await?;
-        let manifest = admin.read_manifest(None).await?.unwrap();
+        demo.collect_seed_garbage().await?;
+        let manifest = demo.admin.read_manifest(None).await?.unwrap();
         assert_eq!(manifest.checkpoints().len(), 1);
         assert_eq!(manifest.checkpoints()[0].name.as_deref(), Some("keep"));
         Ok(())
@@ -1230,14 +880,15 @@ mod tests {
 
     #[test]
     fn demo_shape_matches_historical_format() {
-        let shape = shape_for(&args_with(None), "demo-db");
+        let mut shape = shape_for(&args_with(None), "demo-db");
         assert_eq!(shape.key_space, 36_000);
         assert_eq!(shape.key_width, 8);
         assert_eq!(shape.scatter_mask, (1 << 26) - 1);
         assert_eq!(shape.values, DEMO_VALUES);
         assert_eq!(shape.sst_bytes, DEMO_SST_BYTES);
-        assert_eq!(key_for(0, shape.key_width, 42), "user:00000042");
-        assert_eq!(key_for(4, shape.key_width, 42), "t02/user:00000042");
+        assert_eq!(shape.key(42), "user:00000042");
+        shape.segments = 4;
+        assert_eq!(shape.key(42), "t02/user:00000042");
     }
 
     #[test]
@@ -1256,7 +907,7 @@ mod tests {
         let shape = shape_for(&args, "demo-db");
         assert_eq!(shape.key_space, (100u64 << 30) / 512 * 2);
         assert_eq!(shape.key_width, 9);
-        assert_eq!(key_for(0, shape.key_width, 42), "user:000000042");
+        assert_eq!(shape.key(42), "user:000000042");
     }
 
     #[test]

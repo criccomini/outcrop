@@ -1,6 +1,6 @@
 import { Fragment, useMemo, useState } from 'react'
 import { useLevelSlice } from '../api/client'
-import type { KeyDto, LevelSummaryDto, SstViewDto } from '../api/types'
+import type { KeyDto, LevelSummaryDto } from '../api/types'
 import { formatBytes } from '../lib/format'
 import { effectiveBounds, formatEffectiveRange, sstTitle } from '../lib/range'
 import { keyText } from './KeyDisplay'
@@ -11,10 +11,6 @@ const L0_COLOR = '#b26844'
 function levelColor(level: LevelSummaryDto, index: number): string {
   // L0 is always the first level, so runs start at index 1.
   return level.is_l0 ? L0_COLOR : RUN_COLORS[(index - 1) % RUN_COLORS.length]
-}
-
-function sstUlid(sst: SstViewDto): string {
-  return sst.sst_id.ulid
 }
 
 /** Bars scaled by size: how much data lives in each level. */
@@ -35,7 +31,7 @@ export function SizeView({
         // Split one physical file's share of the bar equally among its views.
         const viewCounts = new Map<string, number>()
         for (const sst of level.ssts ?? []) {
-          const id = sstUlid(sst)
+          const id = sst.ulid
           viewCounts.set(id, (viewCounts.get(id) ?? 0) + 1)
         }
         return (
@@ -56,15 +52,15 @@ export function SizeView({
                     <button
                       key={sst.view_id}
                       title={sstTitle(sst)}
-                      onClick={() => onSelect(sstUlid(sst))}
+                      onClick={() => onSelect(sst.ulid)}
                       className={`relative min-w-0.5 rounded-[2px] transition-[opacity,filter] hover:z-10 hover:brightness-110 hover:ring-2 hover:ring-accent ${
-                        selected === sstUlid(sst) ? 'ring-2 ring-accent-high' : ''
+                        selected === sst.ulid ? 'ring-2 ring-accent-high' : ''
                       }`}
                       style={{
                         backgroundColor: color,
                         flexGrow:
                           Math.max(sst.est_bytes, 1) /
-                          (viewCounts.get(sstUlid(sst)) ?? 1),
+                          (viewCounts.get(sst.ulid) ?? 1),
                       }}
                     />
                   ))
@@ -162,9 +158,9 @@ export function KeyRangeView({
                       <button
                         key={sst.view_id}
                         title={sstTitle(sst)}
-                        onClick={() => onSelect(sstUlid(sst))}
+                        onClick={() => onSelect(sst.ulid)}
                         className={`absolute top-0.5 bottom-0.5 rounded-[2px] transition-[opacity,filter] hover:z-10 hover:opacity-100 hover:brightness-110 hover:ring-2 hover:ring-accent ${
-                          selected === sstUlid(sst) ? 'ring-2 ring-accent-high' : ''
+                          selected === sst.ulid ? 'ring-2 ring-accent-high' : ''
                         }`}
                         style={{
                           left: `${left}%`,
@@ -266,7 +262,7 @@ function BucketSlice({
       {slice.data && (
         <div className="flex flex-wrap gap-1">
           {slice.data.ssts.map((sst) => {
-            const ulid = sstUlid(sst)
+            const ulid = sst.ulid
             return (
               <button
                 key={sst.view_id}

@@ -30,12 +30,12 @@ export function formatEffectiveRange(sst: SstViewDto): string {
 export function sstTitle(sst: SstViewDto): string {
   const lines = [
     `${formatEffectiveRange(sst)}${sst.visible_range ? ' · projected' : ''}`,
-    `SST ${sst.sst_id.ulid} · ${formatBytes(sst.est_bytes)}`,
+    `SST ${sst.ulid} · ${formatBytes(sst.est_bytes)}`,
   ]
   if (sst.visible_range) {
     lines.push(`Physical range ${keyText(sst.first_key)} … ${keyText(sst.last_key)}`)
   }
-  if (sst.visible_range || sst.view_id !== sst.sst_id.ulid) {
+  if (sst.visible_range || sst.view_id !== sst.ulid) {
     lines.push(`View ${sst.view_id}`)
   }
   return lines.join('\n')

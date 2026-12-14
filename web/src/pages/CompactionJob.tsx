@@ -1,22 +1,16 @@
 import { Link, useSearchParams } from 'react-router-dom'
-import { useCompactionJob, useDbPath } from '../api/client'
+import { useCompactionJob } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import type { OutputSstDto } from '../api/types'
-import { outputsText, specText } from '../components/CompactionJobs'
+import { outputsText } from '../components/CompactionJobs'
+import { Row } from '../components/Details'
 import { Panel } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'
 import { StatusBadge } from '../components/StatusBadge'
 import { keyText } from '../components/KeyDisplay'
+import { compactionJobSummary } from '../lib/feed'
 import { formatBytes, formatRelative, formatTime } from '../lib/format'
 import { ulidTimeMs } from '../lib/ulid'
-
-function Row({ label, children }: { label: string; children: React.ReactNode }) {
-  return (
-    <div className="flex justify-between gap-4 border-t border-ink-7/50 py-1.5 text-sm first:border-t-0">
-      <span className="shrink-0 text-ink-4">{label}</span>
-      <span className="min-w-0 break-all text-right text-ink-2">{children}</span>
-    </div>
-  )
-}
 
 function OutputSsts({ outputs }: { outputs: OutputSstDto[] }) {
   const dbPath = useDbPath()
@@ -26,12 +20,12 @@ function OutputSsts({ outputs }: { outputs: OutputSstDto[] }) {
   return (
     <ol className="divide-y divide-ink-7/50">
       {outputs.map((o) => (
-        <li key={o.sst_id.ulid} className="flex items-baseline gap-3 py-1.5 text-sm">
+        <li key={o.ulid} className="flex items-baseline gap-3 py-1.5 text-sm">
           <Link
-            to={dbPath(`/lsm?sst=${o.sst_id.ulid}`)}
+            to={dbPath(`/lsm?sst=${o.ulid}`)}
             className="break-all font-mono text-xs text-accent hover:text-accent-high"
           >
-            {o.sst_id.ulid}
+            {o.ulid}
           </Link>
           <span className="ml-auto shrink-0 text-xs text-ink-4">
             {formatBytes(o.est_bytes)}
@@ -103,38 +97,40 @@ function JobDetails({ id, version }: { id: string; version?: number }) {
           {(c) => (
             <>
               <Panel title="Job">
-                <Row label="Status">
-                  <StatusBadge status={c.status} />
-                </Row>
-                {startedIso && (
-                  <Row label="Started">
-                    {formatTime(startedIso)} ({formatRelative(startedIso)})
+                <div className="divide-y divide-ink-7/50 [&>div]:py-1.5">
+                  <Row label="Status">
+                    <StatusBadge status={c.status} />
                   </Row>
-                )}
-                {c.worker && (
-                  <>
-                    <Row label="Worker">
-                      <span className="font-mono text-xs">{c.worker.worker_id}</span>
+                  {startedIso && (
+                    <Row label="Started">
+                      {formatTime(startedIso)} ({formatRelative(startedIso)})
                     </Row>
-                    <Row label="Last heartbeat">
-                      {c.worker.last_heartbeat
-                        ? `${formatTime(c.worker.last_heartbeat)} (${formatRelative(c.worker.last_heartbeat)})`
-                        : '—'}
-                    </Row>
-                  </>
-                )}
-                <Row label="Spec">
-                  <span className="font-mono text-xs">{specText(c)}</span>
-                </Row>
-                {c.segment && (
-                  <Row label="Segment">
-                    <span className="font-mono text-xs">{keyText(c.segment)}</span>
+                  )}
+                  {c.worker && (
+                    <>
+                      <Row label="Worker">
+                        <span className="font-mono text-xs">{c.worker.worker_id}</span>
+                      </Row>
+                      <Row label="Last heartbeat">
+                        {c.worker.last_heartbeat
+                          ? `${formatTime(c.worker.last_heartbeat)} (${formatRelative(c.worker.last_heartbeat)})`
+                          : '—'}
+                      </Row>
+                    </>
+                  )}
+                  <Row label="Spec">
+                    <span className="font-mono text-xs">{compactionJobSummary(c)}</span>
                   </Row>
-                )}
-                <Row label="Drain">{c.is_drain ? 'yes' : 'no'}</Row>
-                <Row label="Active">{c.active ? 'yes' : 'no'}</Row>
-                <Row label="Bytes processed">{formatBytes(c.bytes_processed)}</Row>
-                <Row label="Outputs">{outputsText(c)}</Row>
+                  {c.segment && (
+                    <Row label="Segment">
+                      <span className="font-mono text-xs">{keyText(c.segment)}</span>
+                    </Row>
+                  )}
+                  <Row label="Drain">{c.is_drain ? 'yes' : 'no'}</Row>
+                  <Row label="Active">{c.active ? 'yes' : 'no'}</Row>
+                  <Row label="Bytes processed">{formatBytes(c.bytes_processed)}</Row>
+                  <Row label="Outputs">{outputsText(c)}</Row>
+                </div>
               </Panel>
               {c.subcompactions?.length > 0 && (
                 <Panel title={`Subcompactions (${c.subcompactions.length})`}>

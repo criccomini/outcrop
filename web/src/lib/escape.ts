@@ -5,7 +5,7 @@ import { useEffect, useRef } from 'react'
 // visual order: full-screen overlays, then drawers, then soft state like
 // search focus, regardless of the order they became active.
 export const ESCAPE_OVERLAY = 20
-export const ESCAPE_DRAWER = 10
+const ESCAPE_DRAWER = 10
 export const ESCAPE_SOFT = 0
 
 interface Entry {

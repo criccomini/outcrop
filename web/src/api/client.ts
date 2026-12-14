@@ -1,7 +1,6 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import type { QueryClient } from '@tanstack/react-query'
-import { useParams } from 'react-router-dom'
-import { splitDbSplat } from '../lib/dbroute'
+import { useDbId } from '../lib/dbroute'
 import type {
   ActivityDto,
   CheckpointStatusDto,
@@ -11,7 +10,6 @@ import type {
   ExternalDbDto,
   GarbageDto,
   GcEventsDto,
-  HealthDto,
   LevelSliceDto,
   LsmSummaryDto,
   ManifestDiffDto,
@@ -28,12 +26,12 @@ import type {
 declare global {
   interface Window {
     /** Injected into index.html by `serve --ui-only --api-url …`. */
-    SLATEDB_API_BASE?: string
+    OUTCROP_API_BASE?: string
   }
 }
 
 /** Remote API origin in ui-only deployments; same-origin ('') otherwise. */
-const API_BASE = window.SLATEDB_API_BASE ?? ''
+const API_BASE = window.OUTCROP_API_BASE ?? ''
 
 export class ApiRequestError extends Error {
   status: number
@@ -101,42 +99,8 @@ export function refreshLiveNow(queryClient: QueryClient): void {
   fireLiveTick(queryClient)
 }
 
-/**
- * The active DB id ("store:path") from the /db/{store}/{path…} route.
- * Hooks accept an explicit id so pages outside that route (the fleet
- * view) can query any DB.
- */
-export function useDbId(explicit?: string): string {
-  const params = useParams()
-  if (explicit !== undefined) return explicit
-  const store = params.store
-  if (!store) return ''
-  const { path } = splitDbSplat(params['*'] ?? '')
-  return path === '' ? '' : `${store}:${path}`
-}
-
-/** App route for a DB id: ('s:p', '/lsm') → '/db/s/p/lsm'. */
-export function dbUrl(id: string, path = ''): string {
-  const i = id.indexOf(':')
-  const [store, dbPath] = i === -1 ? [id, ''] : [id.slice(0, i), id.slice(i + 1)]
-  return `/db/${store}/${dbPath}${path}`
-}
-
-/** Prefixes an app route with the active DB: '/lsm' → '/db/{store}/{path}/lsm'. */
-export function useDbPath(): (path: string) => string {
-  const db = useDbId()
-  return (path: string) => dbUrl(db, path)
-}
-
 function api(db: string): string {
   return `/api/dbs/${encodeURIComponent(db)}`
-}
-
-export function useHealth() {
-  return useQuery<HealthDto, ApiRequestError>({
-    queryKey: ['health'],
-    queryFn: () => fetchJson('/api/health'),
-  })
 }
 
 export function useDbs() {
@@ -267,12 +231,11 @@ export function useManifestDiff(a: number, b: number) {
   })
 }
 
-export function useSst(ulid: string | null) {
+export function useSst(ulid: string) {
   const db = useDbId()
   return useQuery<SstDetailDto, ApiRequestError>({
     queryKey: [db, 'sst', ulid],
-    queryFn: () => fetchJson(`${api(db)}/ssts/${ulid}`),
-    enabled: ulid !== null,
+    queryFn: () => fetchJson(`${api(db)}/ssts/${ulid}?block_limit=200`),
     staleTime: Infinity, // immutable once written
   })
 }
@@ -287,6 +250,7 @@ export function useWal(limit = 200) {
   })
 }
 
+/** Live jobs can load while the first history request warms the cache. */
 export function useCompactorState() {
   const db = useDbId()
   return useQuery<CompactorStateDto, ApiRequestError>({
@@ -361,8 +325,8 @@ export function useGcEvents() {
   })
 }
 
-export function useGarbage(dbId?: string) {
-  const db = useDbId(dbId)
+export function useGarbage() {
+  const db = useDbId()
   return useQuery<GarbageDto, ApiRequestError>({
     queryKey: [db, 'garbage'],
     queryFn: () => fetchJson(`${api(db)}/garbage`),

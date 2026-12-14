@@ -1,6 +1,7 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { dbUrl, fetchSearch } from '../api/client'
+import { fetchSearch } from '../api/client'
+import { dbUrl } from '../lib/dbroute'
 import type { SearchDto } from '../api/types'
 import { ESCAPE_OVERLAY, ESCAPE_SOFT, useEscape } from '../lib/escape'
 import { formatBytes, formatRelative } from '../lib/format'
@@ -20,16 +21,8 @@ function useUlidSearch(dbId: string) {
   const [error, setError] = useState<string | null>(null)
   const [result, setResult] = useState<SearchDto | null>(null)
 
-  // Reset when switching DBs — results belong to one DB.
-  useEffect(() => {
-    setQ('')
-    setOpen(false)
-    setResult(null)
-    setError(null)
-  }, [dbId])
-
   const seq = useRef(0)
-  const runSearch = async (query: string) => {
+  const runSearch = useCallback(async (query: string) => {
     const id = ++seq.current
     setOpen(true)
     setLoading(true)
@@ -45,30 +38,25 @@ function useUlidSearch(dbId: string) {
     } finally {
       if (seq.current === id) setLoading(false)
     }
-  }
+  }, [dbId])
 
   const query = q.trim()
   const validQuery = ULID_RE.test(query) || UUID_RE.test(query)
 
   useEffect(() => {
-    if (query === '') {
-      setOpen(false)
-      setResult(null)
-      setError(null)
-      setLoading(false)
-      return
-    }
     if (!validQuery) {
       setResult(null)
       setError(null)
       setLoading(false)
-      setOpen(true)
+      setOpen(query !== '')
       return
     }
     const t = setTimeout(() => void runSearch(query), 300)
-    return () => clearTimeout(t)
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [query, validQuery, dbId])
+    return () => {
+      clearTimeout(t)
+      seq.current++ // Ignore in-flight results when the input changes.
+    }
+  }, [query, validQuery, runSearch])
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()

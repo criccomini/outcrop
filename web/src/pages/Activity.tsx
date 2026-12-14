@@ -1,12 +1,7 @@
 import { Fragment, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
-import {
-  useActivity,
-  useCompactions,
-  useCompactorState,
-  useDbPath,
-  useGcEvents,
-} from '../api/client'
+import { useActivity, useCompactions, useCompactorState, useGcEvents } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import type {
   ActivityDto,
   GcEventDto,
@@ -16,8 +11,8 @@ import { HelpTip } from '../components/HelpTip'
 import { Panel } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'
 import { StatusBadge } from '../components/StatusBadge'
-import { formatBytes, formatRelative, formatTime } from '../lib/format'
-import { classify, compactionJobSummary, isPureFlush, isScalarOnly } from '../lib/feed'
+import { formatBytes, formatDuration, formatRelative, formatTime } from '../lib/format'
+import { classify, compactionJobSummary, isFlushOrBookkeeping } from '../lib/feed'
 import type { FeedKind } from '../lib/feed'
 import { ulidTimeMs } from '../lib/ulid'
 
@@ -57,7 +52,7 @@ interface Row {
   text: string
   /** Right-side navigation link; GC rows carry a disclosure instead. */
   link?: { to: string; label: string }
-  /** Compactor-job status badge (failed jobs only). */
+  /** Compactor job status badge. */
   badge?: string
   /** GC rows: the individual deletions behind the aggregate, expandable
    *  inline (deleted objects have no page of their own to link to). */
@@ -100,7 +95,7 @@ function transitionRows(items: ActivityDto[]): Row[] {
   }
 
   for (const it of items) {
-    if (isPureFlush(it.diff) || isScalarOnly(it.diff)) {
+    if (isFlushOrBookkeeping(it.diff)) {
       run.push(it)
       continue
     }
@@ -140,16 +135,14 @@ function compactionJobRows(
       seen.add(c.id)
       const at = ulidTimeMs(c.id)
       if (at === null) continue
-      const include =
-        c.status === 'failed' ? true : !c.active && at < oldestTransitionAt
-      if (!include) continue
+      if (c.status !== 'failed' && (c.active || at >= oldestTransitionAt)) continue
       rows.push({
         key: `c${c.id}`,
         at,
         kind: 'compaction',
         text: compactionJobSummary(c),
         link: { to: `/compactions/job/${c.id}?version=${v.id}`, label: 'job' },
-        badge: c.status === 'failed' ? 'failed' : c.status,
+        badge: c.status,
       })
     }
   }
@@ -218,7 +211,7 @@ function GcEventLine({ e }: { e: GcEventDto }) {
         {formatBytes(e.size_bytes)}
       </span>
       <span className="text-xs text-ink-5" title={formatTime(e.written_at)}>
-        written {formatRelative(e.written_at)}
+        age at deletion {formatDuration(Date.parse(e.missing_at) - Date.parse(e.written_at))}
       </span>
       <span className="text-xs text-ink-5" title={formatTime(e.last_seen_at)}>
         last seen {formatRelative(e.last_seen_at)}
@@ -230,15 +223,6 @@ function GcEventLine({ e }: { e: GcEventDto }) {
       )}
     </li>
   )
-}
-
-/** "3h" style duration for quiet-gap dividers. */
-function gapText(ms: number): string {
-  const m = Math.round(ms / 60_000)
-  if (m < 60) return `${m}m`
-  const h = Math.round(m / 60)
-  if (h < 24) return `${h}h`
-  return `${Math.round(h / 24)}d`
 }
 
 const QUIET_GAP_MS = 15 * 60_000
@@ -321,10 +305,9 @@ function FilterBar({
   )
 }
 
-function CompactingNow() {
-  const state = useCompactorState()
+function CompactingNow({ latest }: { latest?: VersionedCompactionsDto }) {
   const dbPath = useDbPath()
-  const active = state.data?.compactions?.compactions.filter((c) => c.active) ?? []
+  const active = latest?.compactions.filter((c) => c.active) ?? []
   if (active.length === 0) return null
   return (
     <div className="mb-4 space-y-1.5">
@@ -358,6 +341,7 @@ function CompactingNow() {
 
 export default function Activity() {
   const query = useActivity(150)
+  const live = useCompactorState()
   const compactions = useCompactions(100)
   const gcEvents = useGcEvents()
   const dbPath = useDbPath()
@@ -387,7 +371,12 @@ export default function Activity() {
     <div>
       <h1 className="text-3xl">Activity</h1>
       <div className="mt-6">
-        <CompactingNow />
+        <CompactingNow latest={live.data?.compactions} />
+        {live.error && (
+          <p className="text-sm text-red-800">
+            Couldn’t load active compactions. {live.error.message}
+          </p>
+        )}
         <QueryGate query={query}>
           {(items) => {
             const all = transitionRows(items)
@@ -406,14 +395,24 @@ export default function Activity() {
               selected.size === 0 ? all : all.filter((r) => selected.has(r.kind))
             return (
               <Panel>
-                {all.length > 0 && (
+                {(all.length > 0 || selected.size > 0) && (
                   <FilterBar
                     counts={counts}
                     selected={selected}
                     onChange={setSelected}
                   />
                 )}
-                {all.length === 0 ? (
+                {compactions.error && (
+                  <p className="text-sm text-red-800">
+                    Couldn’t load compaction history. {compactions.error.message}
+                  </p>
+                )}
+                {gcEvents.error && (
+                  <p className="text-sm text-red-800">
+                    Couldn’t load observed deletions. {gcEvents.error.message}
+                  </p>
+                )}
+                {all.length === 0 && selected.size === 0 ? (
                   <span className="text-sm text-ink-5">
                     Only one manifest version retained — no transitions to show
                     yet.
@@ -432,7 +431,7 @@ export default function Activity() {
                         <Fragment key={row.key}>
                           {gap > QUIET_GAP_MS && (
                             <li className="border-t border-ink-7/50 py-1.5 text-center text-xs text-ink-5">
-                              quiet for {gapText(gap)}
+                              quiet for {formatDuration(gap)}
                             </li>
                           )}
                           <li
@@ -516,6 +515,15 @@ export default function Activity() {
                       )
                     })}
                   </ol>
+                )}
+                {gcEvents.data && selected.has('gc') && (
+                  <p className="mt-3 text-xs text-ink-5">
+                    Outcrop detects deletions by comparing object listings. Observations began{' '}
+                    <span title={formatTime(gcEvents.data.observing_since)}>
+                      {formatRelative(gcEvents.data.observing_since)}
+                    </span>{' '}
+                    and reset when the server restarts.
+                  </p>
                 )}
                 {selected.size > 0 && (
                   <p className="mt-3 text-xs text-ink-5">

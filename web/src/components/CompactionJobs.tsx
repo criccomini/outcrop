@@ -1,32 +1,11 @@
 import { Link } from 'react-router-dom'
-import { useDbPath } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import type { CompactionDto } from '../api/types'
 import { keyText } from './KeyDisplay'
 import { StatusBadge } from './StatusBadge'
+import { compactionJobSummary } from '../lib/feed'
 import { formatBytes, formatRelative, formatTime } from '../lib/format'
 import { ulidTimeMs } from '../lib/ulid'
-
-export function specText(c: CompactionDto): string {
-  const sources = c.sources
-    .map((s) => (s.kind === 'sorted_run' ? `SR ${s.id}` : 'L0'))
-    .reduce<string[]>((acc, label) => {
-      // Collapse repeated L0 sources into "L0 ×n".
-      const last = acc[acc.length - 1]
-      if (label === 'L0' && last?.startsWith('L0')) {
-        const n = last === 'L0' ? 2 : Number(last.slice(4)) + 1
-        acc[acc.length - 1] = `L0 ×${n}`
-      } else {
-        acc.push(label)
-      }
-      return acc
-    }, [])
-  const dst = c.is_drain
-    ? 'drain'
-    : c.destination !== undefined
-      ? `SR ${c.destination}`
-      : '?'
-  return `[${sources.join(', ')}] → ${dst}`
-}
 
 export function jobOutputs(c: CompactionDto) {
   return c.output_ssts.length
@@ -85,7 +64,7 @@ export function JobCells({
       <td className="py-1.5 pr-4">
         <StatusBadge status={job.status} />
       </td>
-      <td className="py-1.5 pr-4 font-mono text-xs">{specText(job)}</td>
+      <td className="py-1.5 pr-4 font-mono text-xs">{compactionJobSummary(job)}</td>
       {columns.segment && (
         <td className="py-1.5 pr-4 font-mono text-xs text-ink-4">
           {job.segment ? keyText(job.segment) : '—'}

@@ -24,17 +24,32 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Frontend typecheck + build
-        # tsc -b runs as part of the build; the release binary embeds web/dist.
+      - name: Check generated API types and build the dashboard
         run: |
           npm ci --prefix web
+          npm run generate --prefix web
+          git diff --exit-code -- web/src/api/types.ts
+          npm test --prefix web
           npm run build --prefix web
 
       - name: Backend tests
-        run: cargo test
+        run: |
+          cargo test --locked
+          cargo test --locked --no-default-features
 
       - name: Release build (frontend embedded)
-        run: cargo build --release
+        run: cargo build --locked --release
+
+      - name: Smoke-test a nested, segmented DB
+        run: |
+          export CLOUD_PROVIDER=local LOCAL_PATH="$RUNNER_TEMP/outcrop"
+          target/release/outcrop traffic --dir "$LOCAL_PATH" --dbs 1 --path teams/demo \
+            --segments 2 --waves 4 --keys-per-wave 50 --compact-secs 0 --seed-only
+          target/release/outcrop serve &
+          server=$!
+          trap 'kill "$server"' EXIT
+          curl -fsS --retry 5 --retry-connrefused http://127.0.0.1:8333/api/health
+          ./scripts/smoke.sh
 
       - uses: actions/upload-artifact@v4
         with:

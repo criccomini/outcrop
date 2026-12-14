@@ -5,6 +5,7 @@ use crate::error::ApiError;
 
 #[derive(rust_embed::RustEmbed)]
 #[folder = "web/dist/"]
+#[cfg_attr(debug_assertions, allow_missing = true)]
 struct Assets;
 
 /// index.html, with the remote API base injected for --ui-only mode so the
@@ -14,10 +15,12 @@ fn index_html(api_base: Option<&str>) -> Option<Response> {
     let Some(base) = api_base else {
         return Some(Html(content.data).into_response());
     };
-    // serde_json string-escapes the URL so it's safe inside the script.
+    // Keep a literal </script> in the URL from closing the element.
     let script = format!(
-        "<script>window.SLATEDB_API_BASE={};</script>",
-        serde_json::to_string(base).expect("strings always serialize")
+        "<script>window.OUTCROP_API_BASE={};</script>",
+        serde_json::to_string(base)
+            .expect("strings always serialize")
+            .replace('<', "\\u003c")
     );
     let html = String::from_utf8_lossy(&content.data);
     let html = match html.find("</head>") {
@@ -35,8 +38,7 @@ pub async fn static_handler(uri: Uri, api_base: Option<String>) -> Response {
     // Unknown API paths must not fall back to index.html: a 200 with HTML
     // turns a route typo into a JSON parse error on the client.
     if path == "api" || path.starts_with("api/") {
-        return ApiError::NotFound(format!("no such API endpoint: {}", uri.path()))
-            .into_response();
+        return ApiError::NotFound(format!("no such API endpoint: {}", uri.path())).into_response();
     }
 
     let path = if path.is_empty() { "index.html" } else { path };

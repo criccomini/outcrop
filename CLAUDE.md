@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A **read-only** web dashboard for inspecting SlateDB databases directly from object storage: a Rust (axum) API server plus a React SPA, shipped as a single binary (`serve` with UI+API/api-only/ui-only modes, plus a `traffic` demo subcommand). DBs are **auto-discovered** by walking the configured store(s) for prefixes with a `manifest/` directory; multiple stores come from a TOML config (`--config`). The dashboard performs zero writes — only manifest reads, SST metadata reads, and object listings. The only thing in this repo that writes is `src/demo.rs` (the `traffic` subcommand), which seeds and churns the local demo DBs.
+A **read-only** web dashboard for inspecting SlateDB databases directly from object storage: a Rust (axum) API server plus a React SPA, shipped as a single binary (`serve` with UI+API/api-only/ui-only modes, plus a `traffic` demo subcommand). DBs are **auto-discovered** by walking the configured store(s) for prefixes with a `manifest/` directory; multiple stores come from a TOML config (`--config`). The dashboard performs zero writes — only manifest reads, SST metadata reads, and object listings. The default `demo` feature enables `traffic` in `src/demo.rs` and `src/demo/bulk.rs`, the only code that writes to databases.
 
 ## Workflow
 
@@ -41,11 +41,15 @@ CLOUD_PROVIDER=local LOCAL_PATH=$(pwd)/demo-data cargo run
 # serve --ui-only --api-url http://host:8333 (SPA only, browser calls API)
 
 cargo test                          # backend unit tests
+cargo test --no-default-features    # dashboard without the demo writer
 cargo test diff::                   # single module (also: convert::, cache::)
 ./scripts/smoke.sh                  # curl every endpoint against a running server
 
+npm ci --prefix web
+npm run generate --prefix web       # regenerate response types after API changes
+npm test --prefix web
 npm run dev --prefix web            # Vite dev server on :5173, proxies /api to :8333
-npm run build --prefix web          # tsc -b && vite build → web/dist
+npm run build --prefix web          # tsc --noEmit && vite build → web/dist
 npx tsc --noEmit                    # typecheck only (run inside web/)
 
 # Single-binary release (frontend embedded via rust-embed)
@@ -54,17 +58,17 @@ npm run build --prefix web && cargo build --release
 
 In **debug** builds rust-embed serves `web/dist` from disk at runtime, so after `npm run build --prefix web` a running debug server picks up frontend changes without a cargo rebuild. Release builds embed the assets at compile time.
 
-Object store configuration comes from ambient environment variables exactly like `slatedb-cli` (`CLOUD_PROVIDER=local|memory|aws|azure` plus provider-specific vars), or from a `--config` TOML with the same keys lowercased inline per store (`${VAR}` values interpolate from the ambient env; stores are built pre-runtime in `src/config.rs` because slatedb's loaders read the process env).
+Object store configuration comes from ambient environment variables exactly like `slatedb-cli` (`CLOUD_PROVIDER=local|memory|aws|azure|gcp` plus provider-specific vars), or from a `--config` TOML with the same keys lowercased inline per store (`${VAR}` values interpolate from the ambient env; stores are built pre-runtime in `src/config.rs` because slatedb's loaders read the process env).
 
 ## Architecture
 
-Request flow: `routes::root_router` (`/api/dbs`, dispatcher, `/metrics`) → `Registry` (`src/registry.rs`: discovery scan via `src/discovery.rs`, lazy per-DB `AppState` + router) → per-DB `src/routes/*` (one file per page/resource, unchanged single-DB handlers, reached by URI-rewriting `/api/dbs/{id}/…` to `/api/…`) → `AppState` (`src/state.rs`) → slatedb `Admin`/`SstReader` or raw object-store listings → DTOs. DB ids are `"{store}:{path}"`; the SPA scopes everything under `/db/{id}/…`.
+`routes::root_router` nests per-DB routes under `/api/dbs/{db}`. The `DbState` extractor resolves the encoded `store:path` id through the registry. Discovery walks store roots, keeps the previous results for failed roots and drops caches for vanished DBs. The SPA uses `/db/{store}/{path}` and parses the page suffix in `web/src/lib/dbroute.ts`.
 
-- **Caching (`src/state.rs`, `src/cache.rs`)** is the core design constraint: every uncached request costs object-store GETs/LISTs, and many viewers may poll. Mutable state (latest manifest, manifest listing, compactor state) sits behind `TtlCache` (default 5s, `--cache-ttl-secs`); its mutex is held across the refresh deliberately, so concurrent callers share one fetch. Objects that are immutable once written (manifest by id, SST detail by ULID) go in `LruMap` and are cached forever.
+- **Caching (`src/state.rs`, `src/cache.rs`)** is the core design constraint: every uncached request costs object-store GETs/LISTs, and many viewers may poll. Mutable state (latest manifest, listings, compactor state) sits behind `TtlCache` (default 5s, `--cache-ttl-secs`); its mutex is held across the refresh deliberately, so concurrent callers share one fetch. Objects that are immutable once written (manifests and compactions by version, SST detail by ULID and block limit) go in a bounded `LruMap`. Only return compaction versions present in the cached listing.
 - **Compacted listing (`CompactedCache` in `src/state.rs`)**: `compacted/` is the one directory that grows with DB size, so it is never fully re-listed per poll. TTL refreshes do a single offset LIST from the last-seen ULID (new SSTs sort after existing ones); deletions reconcile via *background* full sweeps scheduled at `max(60s, 20 × last sweep duration)`, with a recent-write graft so writes racing a sweep don't read as deletions. Consequences to preserve: GC deletion events for compacted SSTs surface on sweep cadence, and the snapshot may briefly list GC'd SSTs.
-- **DTO layer (`src/convert.rs` → `src/dto.rs`)**: slatedb domain types are converted to serde DTOs; `web/src/api/types.ts` mirrors `dto.rs` field-for-field and must be kept in sync. DTOs also derive `utoipa::ToSchema` and every handler carries a `#[utoipa::path]` documenting its **public** `/api/dbs/{db}/…` path (the dispatcher rewrite is invisible to the spec); `src/routes/openapi.rs` assembles the document, served at `/api/openapi.json` with a Scalar reference UI at `/api/docs`. New endpoints/DTOs must be added to the annotations and the `ApiDoc` paths list — the in-file spec test enforces path coverage. Rust `Option` fields use `skip_serializing_if`, so the TS side declares them optional (`?`), not `| null`. Keys are always sent as `KeyDto { hex, utf8? }` — `utf8` only when printable.
+- **API types** live in `src/dto.rs`. Document handlers with `#[utoipa::path]` and register them in `src/routes/openapi.rs`. Both `outcrop openapi` and `/api/openapi.json` expose the schema. `npm run generate --prefix web` regenerates `web/src/api/types.ts`. On omitted `Option` fields use `skip_serializing_if` and `#[schema(nullable = false)]`. Keys use `KeyDto { hex, utf8? }` with `utf8` only when printable. SST views have distinct logical `view_id` and physical `ulid` identifiers. Count every view, but count bytes once per physical file.
 - **Diff (`src/diff.rs`)**: pure function diffing two manifest DTOs keyed on stable identifiers (L0 view ULIDs, sorted-run ids, checkpoint UUIDs); unit-tested in-file.
-- **LSM summary (`src/summary.rs`)**: the LSM page uses `/api/lsm/summary`, not the full `/api/lsm` dump — per-level aggregates plus a 96-bucket max-point-depth coverage histogram, with per-SST detail only for levels ≤64 SSTs, so payloads stay bounded for huge trees. Pure and unit-tested in-file; results cached in an `LruMap` keyed `(manifest_id, segment)`. One segment per response (`?segment=i`; omitted = root, falling to segment 0 when a segmented DB's root is empty). Levels past the detail cap drill down via `/api/lsm/level` (`?run=id&start=hex&end=hex`), which slices one level's SSTs by key range from the cached manifest — pure CPU, no store requests.
+- **LSM summary (`src/summary.rs`)**: the LSM page uses `/api/dbs/{db}/lsm/summary` for per-level aggregates plus a 96-bucket max-point-depth coverage histogram, with per-SST detail only for levels ≤64 SSTs, so payloads stay bounded for huge trees. Pure and unit-tested in-file; results cached in an `LruMap` keyed `(manifest_id, segment)`. One segment per response (`?segment=i`; omitted = root, falling to segment 0 when a segmented DB's root is empty). Levels past the detail cap drill down via `/api/dbs/{db}/lsm/level` (`?run=id&start=hex&end=hex`), which slices one level's SSTs by key range from the cached manifest — pure CPU, no store requests.
 - **Errors (`src/error.rs`)**: `ApiError` → JSON `{"error": ...}` with proper status. Do not put underlying object-store errors in client-facing messages — they embed server-side paths; log at `debug` and return a generic message (see `routes/ssts.rs`).
 - **Static serving (`src/assets.rs`)**: unknown non-API paths fall back to `index.html` for client-side routing; `/api/*` paths must 404 as JSON instead.
 - **List endpoints** cap their `limit` (manifests 500, compactions 200, both clamped to ≥1) and must keep it enforced for every parameter combination — each manifest summary or compactions version in a range costs one object-store GET.

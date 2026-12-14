@@ -1,19 +1,10 @@
-import { Fragment, useState } from 'react'
-import {
-  matchPath,
-  Navigate,
-  NavLink,
-  Route,
-  Routes,
-  useLocation,
-  useNavigate,
-  useParams,
-} from 'react-router-dom'
-import { dbUrl, useDbs, useOverview } from './api/client'
+import { useState } from 'react'
+import { NavLink, Route, Routes, useNavigate, useParams } from 'react-router-dom'
+import { useDbs, useOverview } from './api/client'
 import { RefreshTimer } from './components/RefreshTimer'
 import { MobileSearch, SearchBar } from './components/SearchBar'
 import { ESCAPE_OVERLAY, useEscape } from './lib/escape'
-import { splitDbSplat } from './lib/dbroute'
+import { DbIdContext, dbUrl, parseDbRoute, type DbRoute } from './lib/dbroute'
 import Fleet from './pages/Fleet'
 import Overview from './pages/Overview'
 import Alerts from './pages/Alerts'
@@ -76,61 +67,37 @@ function NavIcon({ name }: { name: IconName }) {
   )
 }
 
-/**
- * /db/{store}/{path…}/{page}: the DB path may contain slashes, so the page
- * is parsed from the splat's tail rather than matched by static routes.
- * /db/{store} (no DB path) lists that store's databases.
- */
-function DbArea() {
-  const params = useParams()
-  const store = params.store ?? ''
-  const splat = params['*'] ?? ''
-  // Old-style /db/store:path URLs redirect to the slash form.
-  if (store.includes(':')) {
-    const [s, ...rest] = store.split(':')
-    return (
-      <Navigate to={`/db/${s}/${rest.join(':')}${splat ? `/${splat}` : ''}`} replace />
-    )
+function DbPage({ page, arg }: DbRoute) {
+  switch (page) {
+    case 'alerts':
+      return <Alerts />
+    case 'activity':
+      return <Activity />
+    case 'lsm':
+      return <Lsm />
+    case 'wal':
+      return <Wal />
+    case 'manifests':
+      return <Manifests />
+    case 'manifests/diff':
+      return <ManifestDiff />
+    case 'manifests/id':
+      return <ManifestDetail id={arg ?? ''} />
+    case 'compactions':
+      return <Compactions />
+    case 'compactions/diff':
+      return <CompactionsDiff />
+    case 'compactions/id':
+      return <CompactionsVersion id={arg ?? ''} />
+    case 'compactions/job':
+      return <CompactionJob id={arg ?? ''} />
+    case 'checkpoints':
+      return <Checkpoints />
+    case 'garbage':
+      return <Garbage />
+    default:
+      return <Overview />
   }
-  const { path, page, arg } = splitDbSplat(splat)
-  if (path === '') return <Fleet store={store} />
-  const pageEl = (() => {
-    switch (page) {
-      case 'alerts':
-        return <Alerts />
-      case 'activity':
-        return <Activity />
-      case 'lsm':
-        return <Lsm />
-      case 'wal':
-        return <Wal />
-      case 'manifests':
-        return <Manifests />
-      case 'manifests/diff':
-        return <ManifestDiff />
-      case 'manifests/id':
-        return <ManifestDetail id={arg ?? ''} />
-      case 'compactions':
-        return <Compactions />
-      case 'compactions/diff':
-        return <CompactionsDiff />
-      case 'compactions/id':
-        return <CompactionsVersion id={arg ?? ''} />
-      case 'compactions/job':
-        return <CompactionJob id={arg ?? ''} />
-      case 'checkpoints':
-        return <Checkpoints />
-      case 'garbage':
-        return <Garbage />
-      default:
-        return <Overview />
-    }
-  })()
-  // Keyed by DB id: pages keep UI state (segment tab, open drawer, diff
-  // picks) in useState, and the DB switcher changes neither the element
-  // type nor its position, so React would otherwise carry that state —
-  // valid only for the previous DB — onto the new one.
-  return <Fragment key={`${store}:${path}`}>{pageEl}</Fragment>
 }
 
 const NAV_LINK_STYLE = ({ isActive }: { isActive: boolean }) =>
@@ -255,29 +222,29 @@ function SidebarNav({
 }
 
 export default function App() {
-  const location = useLocation()
+  return (
+    <Routes>
+      <Route path="/" element={<Layout />} />
+      <Route path="/db/:store/*" element={<Layout />} />
+    </Routes>
+  )
+}
+
+function Layout() {
+  const { store, '*': splat } = useParams()
+  const route = parseDbRoute(store, splat)
+  const { dbId } = route
   const [navOpen, setNavOpen] = useState(false)
   const [collapsed, setCollapsed] = useState(
-    () => localStorage.getItem('sdb-nav-collapsed') === '1',
+    () => localStorage.getItem('outcrop-nav-collapsed') === '1',
   )
   const toggleCollapsed = () =>
     setCollapsed((c) => {
-      localStorage.setItem('sdb-nav-collapsed', c ? '0' : '1')
+      localStorage.setItem('outcrop-nav-collapsed', c ? '0' : '1')
       return !c
     })
   // The nav overlay covers the page; Esc closes it ahead of anything below.
   useEscape(navOpen, () => setNavOpen(false), ESCAPE_OVERLAY)
-  const match = matchPath('/db/:store/*', location.pathname)
-  const route = splitDbSplat(match?.params['*'] ?? '')
-  const dbId =
-    match?.params.store && route.path !== ''
-      ? `${match.params.store}:${route.path}`
-      : null
-  // Where the DB switcher lands: same page on the new DB, except a
-  // manifest-id deep link (ids don't transfer across DBs) drops to the
-  // manifests list.
-  const subPath =
-    route.page === '' ? '' : route.page === 'manifests/id' ? '/manifests' : `/${route.page}`
   // Info-level notes don't warrant a badge; warn/error do. Disabled on the
   // fleet page (no active DB).
   const overview = useOverview(dbId ?? undefined)
@@ -320,7 +287,7 @@ export default function App() {
         <div className={`flex-1 overflow-y-auto ${collapsed ? 'p-2' : 'p-3'}`}>
           <SidebarNav
             dbId={dbId}
-            subPath={subPath}
+            subPath={route.switchPath}
             alertCount={alertCount}
             collapsed={collapsed}
           />
@@ -381,14 +348,14 @@ export default function App() {
           <a href="/" className="flex items-center lg:hidden">
             <img src="/img/logo-full.svg" alt="SlateDB" className="h-7" />
           </a>
-          {dbId && <SearchBar dbId={dbId} />}
+          {dbId && <SearchBar key={dbId} dbId={dbId} />}
           <div className="ml-auto flex items-center gap-3">
             {dbId && (
               <span className="hidden font-mono text-xs text-ink-4 md:inline lg:hidden">
                 {dbId}
               </span>
             )}
-            {dbId && <MobileSearch dbId={dbId} />}
+            {dbId && <MobileSearch key={dbId} dbId={dbId} />}
             <RefreshTimer />
           </div>
         </div>
@@ -415,7 +382,7 @@ export default function App() {
             </div>
             <SidebarNav
               dbId={dbId}
-              subPath={subPath}
+              subPath={route.switchPath}
               alertCount={alertCount}
               onNavigate={() => setNavOpen(false)}
             />
@@ -424,10 +391,14 @@ export default function App() {
       )}
 
       <main className="mx-auto min-w-0 max-w-6xl px-4 py-8">
-        <Routes>
-          <Route path="/" element={<Fleet />} />
-          <Route path="/db/:store/*" element={<DbArea />} />
-        </Routes>
+        {dbId ? (
+          // Reset open drawers, diff selections and segment tabs on DB switches.
+          <DbIdContext.Provider key={dbId} value={dbId}>
+            <DbPage {...route} />
+          </DbIdContext.Provider>
+        ) : (
+          <Fleet store={store} />
+        )}
       </main>
     </div>
   )

@@ -255,7 +255,7 @@ fn level_coverage(ssts: &[SstViewDto], boundaries: &[&KeyDto], buckets: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dto::{BoundDto, RangeDto, SegmentDto, SortedRunDto, SstIdDto};
+    use crate::dto::{BoundDto, RangeDto, SegmentDto, SortedRunDto};
 
     fn key(s: &str) -> KeyDto {
         KeyDto {
@@ -267,9 +267,7 @@ mod tests {
     fn sst(first: &str, last: &str, bytes: u64) -> SstViewDto {
         SstViewDto {
             view_id: format!("{first}-{last}"),
-            sst_id: SstIdDto::Compacted {
-                ulid: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
-            },
+            ulid: "01ARZ3NDEKTSV4RRFFQ69G5FAV".to_string(),
             first_key: Some(key(first)),
             last_key: Some(key(last)),
             est_bytes: bytes,
@@ -469,7 +467,7 @@ mod tests {
         assert_eq!(sr.label, "SR 0");
         assert_eq!(sr.run_id, Some(0));
         assert!(sr.coverage.iter().all(|&d| d <= 1));
-        assert!(sr.coverage.iter().any(|&d| d == 1));
+        assert!(sr.coverage.contains(&1));
     }
 
     #[test]

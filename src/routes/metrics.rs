@@ -30,11 +30,7 @@ type Gauge = (&'static str, &'static str, f64);
 async fn collect_gauges(state: &AppState) -> Vec<Gauge> {
     let mut gauges: Vec<Gauge> = Vec::new();
 
-    let manifest = state.latest_manifest().await.ok().and_then(|m| {
-        m.as_ref()
-            .as_ref()
-            .map(|versioned| convert::manifest_dto(versioned))
-    });
+    let manifest = state.require_manifest(None).await.ok();
     let entries = state.manifest_entries().await.ok();
 
     let up = manifest.is_some();
@@ -44,33 +40,48 @@ async fn collect_gauges(state: &AppState) -> Vec<Gauge> {
         if up { 1.0 } else { 0.0 },
     ));
 
-    if let Some(dto) = &manifest {
-        let (l0_count, run_count, sst_count, l0_bytes, total_bytes) =
-            convert::manifest_totals(dto);
-        let wal_window = dto
-            .next_wal_sst_id
+    if let Some(m) = &manifest {
+        let totals = convert::manifest_totals(m);
+        let wal_window = m
+            .next_wal_sst_id()
             .saturating_sub(1)
-            .saturating_sub(dto.replay_after_wal_id);
+            .saturating_sub(m.replay_after_wal_id());
         gauges.extend([
-            ("slatedb_manifest_id", "Latest manifest id", dto.id as f64),
+            ("slatedb_manifest_id", "Latest manifest id", m.id() as f64),
             (
                 "slatedb_total_bytes",
                 "Estimated total size of L0 plus all sorted runs",
-                total_bytes as f64,
+                totals.est_total_bytes as f64,
             ),
-            ("slatedb_l0_bytes", "Estimated L0 size", l0_bytes as f64),
-            ("slatedb_l0_count", "Number of L0 SST views", l0_count as f64),
+            (
+                "slatedb_l0_bytes",
+                "Estimated L0 size",
+                totals.l0_bytes as f64,
+            ),
+            (
+                "slatedb_l0_count",
+                "Number of L0 SST views",
+                totals.l0_count as f64,
+            ),
             (
                 "slatedb_sorted_run_count",
                 "Number of sorted runs",
-                run_count as f64,
+                totals.sorted_run_count as f64,
             ),
-            ("slatedb_sst_count", "Total SST views in the tree", sst_count as f64),
-            ("slatedb_writer_epoch", "Writer epoch", dto.writer_epoch as f64),
+            (
+                "slatedb_sst_count",
+                "Total SST views in the tree",
+                totals.sst_count as f64,
+            ),
+            (
+                "slatedb_writer_epoch",
+                "Writer epoch",
+                m.writer_epoch() as f64,
+            ),
             (
                 "slatedb_compactor_epoch",
                 "Compactor epoch",
-                dto.compactor_epoch as f64,
+                m.compactor_epoch() as f64,
             ),
             (
                 "slatedb_wal_window",
@@ -80,17 +91,17 @@ async fn collect_gauges(state: &AppState) -> Vec<Gauge> {
             (
                 "slatedb_checkpoint_count",
                 "Checkpoints in the latest manifest",
-                dto.checkpoints.len() as f64,
+                m.checkpoints().len() as f64,
             ),
             (
                 "slatedb_clone_count",
                 "External DBs (clone parents) referenced",
-                dto.external_dbs.len() as f64,
+                m.external_dbs().len() as f64,
             ),
             (
                 "slatedb_last_l0_seq",
                 "Last sequence number flushed to L0",
-                dto.last_l0_seq as f64,
+                m.last_l0_seq() as f64,
             ),
         ]);
     }
@@ -125,10 +136,7 @@ fn render_grouped(per_db: &[(String, Vec<Gauge>)]) -> String {
             if !samples.contains_key(name) {
                 order.push((name, help));
             }
-            samples
-                .entry(name)
-                .or_default()
-                .push((db.clone(), *value));
+            samples.entry(name).or_default().push((db.clone(), *value));
         }
     }
     let mut out = String::new();
@@ -148,17 +156,13 @@ fn render_grouped(per_db: &[(String, Vec<Gauge>)]) -> String {
 ))]
 pub async fn metrics(State(registry): State<Arc<Registry>>) -> impl IntoResponse {
     let mut per_db: Vec<(String, Vec<Gauge>)> = Vec::new();
-    let scan_ok = match registry.scan(false).await {
-        Ok((_, dbs)) => {
-            for db in dbs {
-                if let Ok(handle) = registry.resolve(&db.id).await {
-                    per_db.push((db.id, collect_gauges(&handle.state).await));
-                }
-            }
-            1.0
+    let scan = registry.scan(false).await;
+    let scan_ok = u8::from(scan.complete);
+    for db in &scan.listing.dbs {
+        if let Some(state) = registry.state_for(&db.id) {
+            per_db.push((db.id.clone(), collect_gauges(&state).await));
         }
-        Err(_) => 0.0,
-    };
+    }
 
     let mut out = String::new();
     let _ = writeln!(out, "# HELP outcrop_scan_up Whether DB discovery succeeded");

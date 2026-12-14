@@ -1,10 +1,12 @@
 import { Link, useSearchParams } from 'react-router-dom'
-import { useDbPath, useManifestDiff } from '../api/client'
+import { useManifestDiff } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import type { SstViewDto } from '../api/types'
 import { Panel } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'
 import { formatBytes } from '../lib/format'
-import { narrative } from '../lib/narrative'
+import { classify } from '../lib/feed'
+import { summarizeDiff } from '../lib/manifest'
 import { formatEffectiveRange, sstTitle } from '../lib/range'
 
 function SstChips({ ssts, tone }: { ssts: SstViewDto[]; tone: 'add' | 'del' }) {
@@ -67,7 +69,7 @@ export default function ManifestDiff() {
         {(d) => (
           <div className="mt-6 space-y-6">
             <div className="rounded-lg border border-accent/30 bg-accent-low px-4 py-2.5 text-sm text-accent-high">
-              {narrative(d)}
+              {classify(summarizeDiff(d)).text}
             </div>
 
             <Panel title="L0">

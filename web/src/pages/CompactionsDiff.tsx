@@ -1,14 +1,15 @@
 import { Link, useSearchParams } from 'react-router-dom'
-import { useCompactionsVersion, useDbPath } from '../api/client'
+import { useCompactionsVersion } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import type { CompactionDto } from '../api/types'
 import {
   CompactionJobsTable,
   jobOutputs,
   outputsText,
-  specText,
 } from '../components/CompactionJobs'
 import { Panel } from '../components/Panel'
 import { StatusBadge } from '../components/StatusBadge'
+import { compactionJobSummary } from '../lib/feed'
 import { formatBytes } from '../lib/format'
 
 interface JobChange {
@@ -26,7 +27,7 @@ function outputsChanged(a: CompactionDto, b: CompactionDto): boolean {
     before.length !== after.length ||
     before.some(
       (o, i) =>
-        o.sst_id.ulid !== after[i].sst_id.ulid || o.est_bytes !== after[i].est_bytes,
+        o.ulid !== after[i].ulid || o.est_bytes !== after[i].est_bytes,
     )
   )
 }
@@ -162,7 +163,7 @@ export default function CompactionsDiff() {
                           className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5 py-2"
                         >
                           <StatusBadge status={job.status} />
-                          <span className="font-mono text-xs">{specText(job)}</span>
+                          <span className="font-mono text-xs">{compactionJobSummary(job)}</span>
                           <span className="min-w-0 text-sm text-ink-3">
                             {changes.join('; ')}
                           </span>

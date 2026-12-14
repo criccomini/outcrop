@@ -5,7 +5,7 @@
 //! stay out of the file, and any key not present falls through to the
 //! ambient env entirely.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde::Deserialize;
@@ -20,7 +20,7 @@ pub struct ConfigFile {
 pub struct StoreConfig {
     /// Unique store name; becomes the prefix of every DB id ("name:path").
     pub name: String,
-    /// local | memory | aws | azure
+    /// local | memory | aws | azure | gcp
     pub provider: String,
     /// Prefixes to scan for DBs; default: the store root.
     #[serde(default = "default_roots")]
@@ -34,7 +34,7 @@ fn default_roots() -> Vec<String> {
     vec![String::new()]
 }
 
-pub struct BuiltStore {
+pub struct Store {
     pub name: String,
     pub provider: String,
     pub object_store: Arc<dyn ObjectStore>,
@@ -46,6 +46,7 @@ pub fn parse(text: &str) -> anyhow::Result<ConfigFile> {
     if cfg.stores.is_empty() {
         anyhow::bail!("config has no [[stores]] entries");
     }
+    let mut names = HashSet::new();
     for s in &cfg.stores {
         if s.name.is_empty()
             || !s
@@ -58,12 +59,9 @@ pub fn parse(text: &str) -> anyhow::Result<ConfigFile> {
                 s.name
             );
         }
-    }
-    let mut names: Vec<&str> = cfg.stores.iter().map(|s| s.name.as_str()).collect();
-    names.sort_unstable();
-    names.dedup();
-    if names.len() != cfg.stores.len() {
-        anyhow::bail!("store names must be unique");
+        if !names.insert(&s.name) {
+            anyhow::bail!("duplicate store name '{}'", s.name);
+        }
     }
     Ok(cfg)
 }
@@ -113,51 +111,36 @@ pub fn build_store(cfg: &StoreConfig) -> anyhow::Result<Arc<dyn ObjectStore>> {
         staged.push((key.to_uppercase(), value));
     }
 
-    let mut saved: Vec<(String, Option<String>)> = Vec::new();
+    staged.push(("CLOUD_PROVIDER".into(), cfg.provider.clone()));
+    let mut saved = Vec::new();
     for (key, value) in &staged {
-        saved.push((key.clone(), std::env::var(key).ok()));
+        saved.push((key.clone(), std::env::var_os(key)));
         std::env::set_var(key, value);
     }
 
-    let result = match cfg.provider.to_lowercase().as_str() {
-        "local" => slatedb::admin::load_local(),
-        "memory" => slatedb::admin::load_memory(),
-        "aws" => slatedb::admin::load_aws(),
-        "azure" => slatedb::admin::load_azure(),
-        other => {
-            // Restore before bailing.
-            restore(&saved);
-            anyhow::bail!(
-                "store '{}': unsupported provider '{other}' (local | memory | aws | azure)",
-                cfg.name
-            );
-        }
-    };
-
-    restore(&saved);
-    result.map_err(|e| anyhow::anyhow!("store '{}': {e}", cfg.name))
-}
-
-fn restore(saved: &[(String, Option<String>)]) {
-    for (key, old) in saved {
+    // Providers come from SlateDB. Skip implicit .env loading here so that
+    // building one configured store cannot leak settings into the next.
+    let result = slatedb::admin::load_object_store_from_env(Some(String::new()));
+    for (key, old) in saved.into_iter().rev() {
         match old {
             Some(v) => std::env::set_var(key, v),
             None => std::env::remove_var(key),
         }
     }
+    result.map_err(|e| anyhow::anyhow!("store '{}': {e}", cfg.name))
 }
 
 /// All stores from a config file, built sequentially pre-runtime.
-pub fn build_stores(text: &str) -> anyhow::Result<Vec<BuiltStore>> {
+pub fn build_stores(text: &str) -> anyhow::Result<Vec<Store>> {
     let cfg = parse(text)?;
     cfg.stores
-        .iter()
+        .into_iter()
         .map(|s| {
-            Ok(BuiltStore {
-                name: s.name.clone(),
+            Ok(Store {
+                object_store: build_store(&s)?,
+                name: s.name,
                 provider: s.provider.to_lowercase(),
-                object_store: build_store(s)?,
-                roots: s.roots.clone(),
+                roots: s.roots,
             })
         })
         .collect()
@@ -199,24 +182,24 @@ mod tests {
 
     #[test]
     fn expands_env_references() {
-        std::env::set_var("DASH_TEST_VAR", "sekrit");
+        let path = std::env::var("PATH").unwrap();
         assert_eq!(
-            expand_vars("a-${DASH_TEST_VAR}-b", "test").unwrap(),
-            "a-sekrit-b"
+            expand_vars("a-${PATH}-b", "test").unwrap(),
+            format!("a-{path}-b")
         );
-        let err = expand_vars("${DASH_TEST_MISSING}", "store 'x', key 'k'")
+        let err = expand_vars("${OUTCROP_TEST_MISSING}", "store 'x', key 'k'")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("DASH_TEST_MISSING"), "{err}");
+        assert!(err.contains("OUTCROP_TEST_MISSING"), "{err}");
         assert!(expand_vars("${oops", "test").is_err());
     }
 
     #[test]
     fn builds_local_store_and_restores_env() {
-        let dir = std::env::temp_dir().join("sdb-dash-config-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        std::env::set_var("LOCAL_PATH", "/nonexistent-ambient");
-        let cfg = StoreConfig {
+        let dir = std::env::temp_dir();
+        let provider = std::env::var_os("CLOUD_PROVIDER");
+        let local_path = std::env::var_os("LOCAL_PATH");
+        let mut cfg = StoreConfig {
             name: "t".into(),
             provider: "local".into(),
             roots: vec![String::new()],
@@ -226,11 +209,12 @@ mod tests {
             )]),
         };
         build_store(&cfg).unwrap();
-        // The ambient value is back after the build.
-        assert_eq!(
-            std::env::var("LOCAL_PATH").unwrap(),
-            "/nonexistent-ambient"
-        );
-        std::env::remove_var("LOCAL_PATH");
+        assert_eq!(std::env::var_os("CLOUD_PROVIDER"), provider);
+        assert_eq!(std::env::var_os("LOCAL_PATH"), local_path);
+
+        cfg.provider = "unknown".into();
+        assert!(build_store(&cfg).is_err());
+        assert_eq!(std::env::var_os("CLOUD_PROVIDER"), provider);
+        assert_eq!(std::env::var_os("LOCAL_PATH"), local_path);
     }
 }

@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
-import { useCompactionsVersion, useDbPath } from '../api/client'
+import { useCompactionsVersion } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import { CompactionJobsTable } from '../components/CompactionJobs'
 import { Panel } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'

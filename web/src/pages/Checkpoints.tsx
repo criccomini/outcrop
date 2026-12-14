@@ -1,5 +1,6 @@
 import { Link } from 'react-router-dom'
-import { useCheckpoints, useClones, useDbPath } from '../api/client'
+import { useCheckpoints, useClones } from '../api/client'
+import { useDbPath } from '../lib/dbroute'
 import { Panel } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'
 import { formatRelative, formatTime } from '../lib/format'
