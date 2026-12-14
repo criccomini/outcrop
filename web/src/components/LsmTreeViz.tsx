@@ -12,8 +12,8 @@ function levelColor(level: LevelSummaryDto, index: number): string {
   return level.is_l0 ? L0_COLOR : RUN_COLORS[(index - 1) % RUN_COLORS.length]
 }
 
-function sstUlid(sst: SstViewDto): string | null {
-  return sst.sst_id.kind === 'compacted' ? sst.sst_id.ulid : null
+function sstUlid(sst: SstViewDto): string {
+  return sst.sst_id.ulid
 }
 
 function sstTitle(sst: SstViewDto): string {
@@ -57,10 +57,7 @@ export function SizeView({
                     <button
                       key={sst.view_id}
                       title={sstTitle(sst)}
-                      onClick={() => {
-                        const ulid = sstUlid(sst)
-                        if (ulid) onSelect(ulid)
-                      }}
+                      onClick={() => onSelect(sstUlid(sst))}
                       className={`relative min-w-0.5 rounded-[2px] transition-[opacity,filter] hover:z-10 hover:brightness-110 hover:ring-2 hover:ring-accent ${
                         selected === sstUlid(sst) ? 'ring-2 ring-accent-high' : ''
                       }`}
@@ -155,10 +152,7 @@ export function KeyRangeView({
                       <button
                         key={sst.view_id}
                         title={sstTitle(sst)}
-                        onClick={() => {
-                          const ulid = sstUlid(sst)
-                          if (ulid) onSelect(ulid)
-                        }}
+                        onClick={() => onSelect(sstUlid(sst))}
                         className={`absolute top-0.5 bottom-0.5 rounded-[2px] transition-[opacity,filter] hover:z-10 hover:opacity-100 hover:brightness-110 hover:ring-2 hover:ring-accent ${
                           selected === sstUlid(sst) ? 'ring-2 ring-accent-high' : ''
                         }`}
@@ -266,18 +260,15 @@ function BucketSlice({
             return (
               <button
                 key={sst.view_id}
-                disabled={!ulid}
                 title={sstTitle(sst)}
-                onClick={() => {
-                  if (ulid) onSelect(ulid)
-                }}
+                onClick={() => onSelect(ulid)}
                 className={`rounded border bg-surface-1 px-2 py-0.5 font-mono transition-colors ${
-                  selected !== null && selected === ulid
+                  selected === ulid
                     ? 'border-accent-high text-accent-high'
                     : 'border-ink-6 text-ink-3 hover:border-accent hover:text-ink-1'
                 }`}
               >
-                …{ulid ? ulid.slice(-6) : '?'} · {formatBytes(sst.est_bytes)}
+                …{ulid.slice(-6)} · {formatBytes(sst.est_bytes)}
               </button>
             )
           })}

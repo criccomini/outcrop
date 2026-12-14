@@ -33,7 +33,6 @@ pub struct RangeDto {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SstIdDto {
-    Wal { id: u64 },
     Compacted { ulid: String },
 }
 

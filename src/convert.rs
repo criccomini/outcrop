@@ -43,11 +43,8 @@ fn range_dto<R: RangeBounds<Bytes>>(r: &R) -> RangeDto {
 }
 
 pub fn sst_id_dto(id: &SsTableId) -> SstIdDto {
-    match id {
-        SsTableId::Wal(id) => SstIdDto::Wal { id: *id },
-        SsTableId::Compacted(ulid) => SstIdDto::Compacted {
-            ulid: ulid.to_string(),
-        },
+    SstIdDto::Compacted {
+        ulid: id.value().to_string(),
     }
 }
 
@@ -71,7 +68,7 @@ pub fn sorted_run_dto(run: &SortedRun) -> SortedRunDto {
     SortedRunDto {
         id: run.id,
         est_bytes: run.estimate_size(),
-        ssts: run.sst_views.iter().map(sst_view_dto).collect(),
+        ssts: run.sst_views().iter().map(sst_view_dto).collect(),
     }
 }
 
@@ -210,6 +207,16 @@ pub fn versioned_compactions_dto(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sst_id_preserves_compacted_wire_format() {
+        let ulid = ulid::Ulid::new();
+        let dto = sst_id_dto(&SsTableId::new(ulid));
+        assert_eq!(
+            serde_json::to_value(dto).unwrap(),
+            serde_json::json!({ "kind": "compacted", "ulid": ulid.to_string() })
+        );
+    }
 
     #[test]
     fn key_dto_printable_utf8() {

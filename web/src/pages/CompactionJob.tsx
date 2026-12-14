@@ -68,19 +68,15 @@ export default function CompactionJob({ id }: { id: string }) {
                   <ol className="divide-y divide-ink-7/50">
                     {c.output_ssts.map((o) => (
                       <li
-                        key={o.sst_id.kind === 'compacted' ? o.sst_id.ulid : String(o.sst_id.id)}
+                        key={o.sst_id.ulid}
                         className="flex items-baseline gap-3 py-1.5 text-sm"
                       >
-                        {o.sst_id.kind === 'compacted' ? (
-                          <Link
-                            to={dbPath(`/lsm?sst=${o.sst_id.ulid}`)}
-                            className="font-mono text-xs text-accent hover:text-accent-high"
-                          >
-                            {o.sst_id.ulid}
-                          </Link>
-                        ) : (
-                          <span className="font-mono text-xs">wal #{o.sst_id.id}</span>
-                        )}
+                        <Link
+                          to={dbPath(`/lsm?sst=${o.sst_id.ulid}`)}
+                          className="font-mono text-xs text-accent hover:text-accent-high"
+                        >
+                          {o.sst_id.ulid}
+                        </Link>
                         <span className="ml-auto shrink-0 text-xs text-ink-4">
                           {formatBytes(o.est_bytes)}
                         </span>

@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use futures::TryStreamExt;
 use slatedb::admin::{Admin, AdminBuilder};
-use slatedb::manifest::{SsTableId, VersionedManifest};
+use slatedb::manifest::VersionedManifest;
 use slatedb::object_store::path::Path;
 use slatedb::object_store::ObjectStore;
 use slatedb::SstReader;
@@ -216,19 +216,7 @@ impl AppState {
     fn peek_latest_refs(&self) -> Option<LatestRefs> {
         let cached = self.latest_manifest.peek()?;
         let m = cached.as_ref().as_ref()?;
-        let mut compacted = std::collections::HashSet::new();
-        let mut collect = |l0: &std::collections::VecDeque<slatedb::manifest::SsTableView>,
-                           runs: &[slatedb::manifest::SortedRun]| {
-            for view in l0.iter().chain(runs.iter().flat_map(|r| r.sst_views.iter())) {
-                if let SsTableId::Compacted(ulid) = view.sst.id {
-                    compacted.insert(ulid);
-                }
-            }
-        };
-        collect(m.l0(), m.compacted());
-        for seg in m.segments() {
-            collect(seg.l0(), seg.compacted());
-        }
+        let compacted = m.all_sst_views().map(|view| view.sst.id.value()).collect();
         // Only unexpired checkpoints pin manifests: the GC removes expired
         // ones and then deletes their targets in the same sweep, so counting
         // them here would flag every such deletion as an anomaly.

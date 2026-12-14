@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::extract::{Query, State};
 use axum::Json;
 use serde::Deserialize;
-use slatedb::manifest::{SsTableId, SortedRun, SsTableView, VersionedManifest};
+use slatedb::manifest::{SortedRun, SsTableView, VersionedManifest};
 use ulid::Ulid;
 
 use crate::dto::{
@@ -36,7 +36,7 @@ fn scan_views<'a>(
 ) {
     let sep = if label.is_empty() { "" } else { " " };
     for view in l0 {
-        if matches!(view.sst.id, SsTableId::Compacted(u) if u == *ulid) {
+        if view.sst.id.value() == *ulid {
             places.push(format!("SST in{sep}{label} L0"));
         }
         if view.id == *ulid {
@@ -44,8 +44,8 @@ fn scan_views<'a>(
         }
     }
     for run in runs {
-        for view in &run.sst_views {
-            if matches!(view.sst.id, SsTableId::Compacted(u) if u == *ulid) {
+        for view in run.sst_views() {
+            if view.sst.id.value() == *ulid {
                 places.push(format!("SST in{sep}{label} SR {}", run.id));
             }
             if view.id == *ulid {
@@ -153,10 +153,7 @@ pub async fn search(
                     if c.id() == ulid {
                         push("job");
                     }
-                    if c.output_ssts()
-                        .iter()
-                        .any(|h| matches!(h.id, SsTableId::Compacted(u) if u == ulid))
-                    {
+                    if c.output_ssts().iter().any(|h| h.id.value() == ulid) {
                         push("output");
                     }
                 }

@@ -80,7 +80,7 @@ pub async fn get_one(
                 .iter()
                 .take(MAX_INDEX_BLOCKS)
                 .map(|(offset, first_key)| BlockMetaDto {
-                    offset: *offset,
+                    offset,
                     first_key: key_dto(first_key),
                 })
                 .collect(),

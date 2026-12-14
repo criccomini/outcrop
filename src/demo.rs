@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use slatedb::admin::{Admin, AdminBuilder};
 use slatedb::config::{
     CheckpointOptions, CompactionWorkerOptions, CompactorOptions, FlushOptions, FlushType,
-    GarbageCollectorDirectoryOptions, GarbageCollectorOptions, PutOptions, Settings, WriteOptions,
+    GarbageCollectorDirectoryOptions, GarbageCollectorOptions, Settings,
 };
 use slatedb::manifest::{SortedRun, SsTableView};
 use slatedb::object_store::local::LocalFileSystem;
@@ -365,7 +365,10 @@ async fn open_bulk_db(
         // passes; disable the embedded GC so two collectors never race.
         garbage_collector_options: match warp {
             true => None,
-            false => Settings::default().garbage_collector_options,
+            false => Some(GarbageCollectorOptions {
+                boundary_files_enabled: false,
+                ..GarbageCollectorOptions::default()
+            }),
         },
         compactor_options: Some(CompactorOptions {
             poll_interval: Duration::from_millis(500),
@@ -383,6 +386,33 @@ async fn open_bulk_db(
     Ok(apply_segments(builder, shape.segments).build().await?)
 }
 
+fn traffic_gc_options() -> GarbageCollectorOptions {
+    // LocalFileSystem does not support conditional boundary file updates.
+    let mut gc = GarbageCollectorOptions {
+        boundary_files_enabled: false,
+        ..GarbageCollectorOptions::default()
+    };
+    // Keep the demo moving at one sweep per minute. Retain SlateDB's
+    // minimum ages and dry-run policy for WAL fences.
+    let interval = Some(Duration::from_secs(60));
+    for dir in [
+        &mut gc.manifest_options,
+        &mut gc.wal_options,
+        &mut gc.wal_fence_options,
+        &mut gc.compacted_options,
+        &mut gc.compactions_options,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        dir.interval = interval;
+    }
+    if let Some(detach) = &mut gc.detach_options {
+        detach.interval = interval;
+    }
+    gc
+}
+
 async fn open_traffic_db(
     path: &str,
     segments: usize,
@@ -391,10 +421,9 @@ async fn open_traffic_db(
 ) -> anyhow::Result<Db> {
     let settings = Settings {
         // Small L0 SSTs so the tree visibly evolves within seconds, and
-        // bloom filters on every SST. Unlike the seed phase, keep the
-        // embedded compactor and GC at their defaults: watching them work
-        // (GC sweeps every minute, deleting objects older than 5 minutes)
-        // is the point of traffic mode.
+        // bloom filters on every SST. Let the embedded compactor and GC
+        // run so the dashboard shows their progress.
+        garbage_collector_options: Some(traffic_gc_options()),
         l0_sst_size_bytes: 128 * 1024,
         min_filter_keys: 0,
         // One WAL SST per second instead of ten per second; keeps the WAL
@@ -429,19 +458,14 @@ async fn write_waves(
     written: &mut u64,
     deleted: &mut u64,
 ) -> anyhow::Result<()> {
-    // Don't await durability per write — the memtable flush at the end of
-    // each wave makes everything durable, and serial durable puts would
-    // crawl at the WAL flush interval.
-    let write_opts = WriteOptions {
-        await_durable: false,
-        ..Default::default()
-    };
+    // Writes return before durability. Flush once per wave instead of
+    // waiting on each write handle at the WAL flush interval.
     for wave in waves {
         for _ in 0..args.keys_per_wave {
             let k = rng.next() % shape.key_space;
             let key = key_for(shape.segments, shape.key_width, k);
             if rng.next() % 10 == 0 && *written > 0 {
-                db.delete_with_options(&key, &write_opts).await?;
+                db.delete(&key).await?;
                 *deleted += 1;
             } else {
                 let len = shape.values.sample(rng);
@@ -451,8 +475,7 @@ async fn write_waves(
                     .cycle()
                     .take(len)
                     .collect::<Vec<u8>>();
-                db.put_with_options(&key, &value, &PutOptions::default(), &write_opts)
-                    .await?;
+                db.put(&key, &value).await?;
                 *written += 1;
             }
         }
@@ -685,10 +708,6 @@ async fn bulk_seed(
     );
 
     let db = open_bulk_db(db_path, shape, args.no_wal, args.time_warp, store.clone()).await?;
-    let write_opts = WriteOptions {
-        await_durable: false,
-        ..Default::default()
-    };
     let mut rng = Lcg(42);
     let started = Instant::now();
     let mut written = 0u64;
@@ -713,7 +732,7 @@ async fn bulk_seed(
                 batch.put(key, value);
                 entries += 1;
             }
-            db.write_with_options(batch, &write_opts).await?;
+            db.write(batch).await?;
             tranche += batch_bytes as u64;
         }
         written += tranche;
@@ -892,7 +911,7 @@ async fn collect_seed_garbage(
             compactions_options: dir_opts(Duration::from_secs(300)),
             detach_options: None,
             metric_level: None,
-            boundary_files_enabled: true,
+            boundary_files_enabled: false,
             object_store_max_retries: None,
         })
         .await?;
@@ -960,10 +979,6 @@ async fn run_one(
     let churn_values = args.value_bytes.unwrap_or(DEMO_VALUES);
     let mut inserted: u64 = 0;
     let mut rng = Lcg(0xC0FFEE + idx as u64);
-    let write_opts = WriteOptions {
-        await_durable: false,
-        ..Default::default()
-    };
 
     println!(
         "[{db_path}] simulating ~{rate:.0} ops/s (swings 20–100% on a 4m cycle)"
@@ -1005,8 +1020,7 @@ async fn run_one(
             if roll == 0 && puts > 0 {
                 // 10% deletes of a random existing key.
                 let k = existing(rng.next(), inserted);
-                db.delete_with_options(key_for(segments, shape.key_width, k), &write_opts)
-                    .await?;
+                db.delete(key_for(segments, shape.key_width, k)).await?;
                 deletes += 1;
             } else {
                 // 20% inserts of fresh keys, 70% updates of existing ones.
@@ -1026,8 +1040,7 @@ async fn run_one(
                     .cycle()
                     .take(len)
                     .collect::<Vec<u8>>();
-                db.put_with_options(&key, &value, &PutOptions::default(), &write_opts)
-                    .await?;
+                db.put(&key, &value).await?;
                 puts += 1;
             }
         }
@@ -1142,6 +1155,23 @@ pub async fn run_traffic(args: TrafficArgs) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_traffic_gc_sweeps_every_minute_without_boundary_files() {
+        let gc = traffic_gc_options();
+        assert!(!gc.boundary_files_enabled);
+        for dir in [
+            gc.manifest_options,
+            gc.wal_options,
+            gc.compacted_options,
+            gc.compactions_options,
+        ] {
+            let dir = dir.unwrap();
+            assert_eq!(dir.interval, Some(Duration::from_secs(60)));
+            assert_eq!(dir.min_age, Duration::from_secs(300));
+        }
+        assert!(gc.wal_fence_options.unwrap().dry_run);
+    }
 
     #[test]
     fn parse_size_accepts_binary_units_any_case() {

@@ -15,9 +15,7 @@ export interface RangeDto {
   end?: BoundDto
 }
 
-export type SstIdDto =
-  | { kind: 'wal'; id: number }
-  | { kind: 'compacted'; ulid: string }
+export type SstIdDto = { kind: 'compacted'; ulid: string }
 
 export interface SstViewDto {
   view_id: string

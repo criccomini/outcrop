@@ -1,10 +1,10 @@
-use std::collections::{BTreeSet, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use axum::extract::State;
 use axum::Json;
 use chrono::{DateTime, Utc};
-use slatedb::manifest::{SsTableId, VersionedManifest};
+use slatedb::manifest::VersionedManifest;
 use ulid::Ulid;
 
 use crate::dto::{GarbageDto, GcEventsDto};
@@ -15,20 +15,7 @@ use crate::state::AppState;
 /// Compacted-SST ULIDs referenced by a manifest's root tree and segments,
 /// plus the WAL window it needs for replay.
 fn manifest_refs(m: &VersionedManifest) -> ManifestRefs {
-    let mut compacted: HashSet<Ulid> = HashSet::new();
-    let mut collect = |l0: &std::collections::VecDeque<slatedb::manifest::SsTableView>,
-                       runs: &[slatedb::manifest::SortedRun]| {
-        let views = l0.iter().chain(runs.iter().flat_map(|r| r.sst_views.iter()));
-        for view in views {
-            if let SsTableId::Compacted(ulid) = view.sst.id {
-                compacted.insert(ulid);
-            }
-        }
-    };
-    collect(m.l0(), m.compacted());
-    for seg in m.segments() {
-        collect(seg.l0(), seg.compacted());
-    }
+    let compacted = m.all_sst_views().map(|view| view.sst.id.value()).collect();
     ManifestRefs {
         id: m.id(),
         compacted,
@@ -48,10 +35,7 @@ fn newest_l0_dt(m: &VersionedManifest) -> DateTime<Utc> {
             last_compacted.map(|u| DateTime::<Utc>::from(u.datetime()))
         } else {
             l0.iter()
-                .filter_map(|v| match v.sst.id {
-                    SsTableId::Compacted(u) => Some(DateTime::<Utc>::from(u.datetime())),
-                    SsTableId::Wal(_) => None,
-                })
+                .map(|v| DateTime::<Utc>::from(v.sst.id.value().datetime()))
                 .max()
         }
     };

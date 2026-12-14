@@ -12,12 +12,10 @@ const STALE_MANIFEST_AFTER_MINS: i64 = 10;
 /// Un-replayed WAL SSTs before warning about replay backlog.
 const WAL_WINDOW_WARN: u64 = 100;
 /// How long past expiry a checkpoint may linger before it's suspicious.
-/// Expired-but-unswept checkpoints are normal slatedb operation: every
-/// compaction commit writes an internal 15-minute checkpoint, and the GC
-/// sweeps expired ones on its own cadence — one that stretches to minutes
-/// under churn, since each pass reads every checkpointed manifest. Only a
-/// checkpoint stale past any healthy sweep cadence indicates a GC problem.
-const EXPIRED_CHECKPOINT_GRACE_MINS: i64 = 20;
+/// Compactions create internal checkpoints with a default lifetime of 15
+/// minutes. Allow three default 10-minute GC intervals after expiry before
+/// warning, since a sweep reads every checkpointed manifest under churn.
+const EXPIRED_CHECKPOINT_GRACE_MINS: i64 = 30;
 
 pub struct WarningInputs<'a> {
     pub manifest: &'a ManifestDto,
@@ -206,11 +204,11 @@ mod tests {
 
     #[test]
     fn recently_expired_checkpoints_are_normal_gc_lag() {
-        // The compactor mints 15-minute internal checkpoints constantly;
-        // expired ones awaiting the next GC sweep must not warn.
+        // The compactor creates 15-minute checkpoints by default.
+        // Expired ones awaiting the next GC sweep must not warn.
         let mut m = manifest();
         m.checkpoints = vec![
-            checkpoint(10, Some(now() - Duration::minutes(19))),
+            checkpoint(10, Some(now() - Duration::minutes(30))),
             checkpoint(10, Some(now() + Duration::minutes(1))),
             checkpoint(10, None),
         ];
@@ -222,7 +220,7 @@ mod tests {
         let mut m = manifest();
         m.checkpoints = vec![
             checkpoint(10, Some(now() - Duration::minutes(45))),
-            checkpoint(10, Some(now() - Duration::minutes(21))),
+            checkpoint(10, Some(now() - Duration::minutes(31))),
             checkpoint(10, Some(now() - Duration::minutes(1))),
         ];
         let live: HashSet<u64> = [10].into_iter().collect();
