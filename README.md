@@ -158,6 +158,23 @@ CLOUD_PROVIDER=local LOCAL_PATH=$(pwd)/demo-data cargo run
 
 Note: `LOCAL_PATH` must be absolute; the object store canonicalizes it.
 
+To explore incremental compaction, seed a fresh local demo store. The
+experimental flag also applies to live traffic. Long sorted-run merges
+can publish output while the job is running. Short merges may finish
+before the first progress update.
+
+```sh
+cargo run -- traffic --dir ./demo-data/bulk --dbs 1 --segments 0 --target-size 4GiB \
+  --max-garbage 1GiB --sst-bytes 4MiB --incremental-compaction --seed-only
+CLOUD_PROVIDER=local LOCAL_PATH=$(pwd)/demo-data/bulk cargo run
+```
+
+Use `--target-size` only on a demo DB without concurrent readers. During
+bulk seeding, compactor checkpoints expire immediately and the seeder
+runs GC when garbage exceeds the budget and again at shutdown. Allow
+extra disk space for in-flight compactions and the WAL. Live traffic
+keeps SlateDB's default 15-minute compactor checkpoint lifetime.
+
 ## Development
 
 ```sh

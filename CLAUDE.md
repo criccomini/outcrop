@@ -19,7 +19,7 @@ cargo run -- traffic                # --dbs N fleet size; --clean wipes ./demo-d
                                     # each DB randomly (stably by name) segments or not (--segments overrides)
 
 # Bulk mode: --target-size switches seeding to unthrottled batched writes
-# (embedded compactor + GC running) until the manifest's live bytes reach
+# (embedded compactor and explicit GC) until the manifest's live bytes reach
 # the target; resumable, since progress is measured from the store. Re-runs
 # against an existing DB must repeat the same flags (key space isn't
 # persisted). SST count ≈ target-size / sst-bytes.
@@ -27,9 +27,11 @@ cargo run -- traffic --target-size 50GiB --seed-only   # defaults: --dbs 1,
                                     # --value-bytes 4KiB..64KiB, --sst-bytes 32MiB;
                                     # --no-wal halves seed bytes written.
 # Seeding is chunked: writes pause + GC when non-live bytes exceed
-# --max-garbage (default 32GiB; the compactor's internal 15-minute
-# checkpoints pin replaced SSTs, so pauses can last up to ~15m). Peak disk
-# per DB ≈ target-size + max-garbage + in-flight compaction slack.
+# --max-garbage (default 32GiB). Only bulk seeding shortens the default
+# 15-minute compactor checkpoint lifetime to zero. Use a demo DB without
+# concurrent readers. Peak disk per DB ≈ target-size + max-garbage +
+# in-flight compaction slack. --incremental-compaction enables experimental
+# sorted-run commits and 500ms worker heartbeats during bulk seeding.
 
 # Run the server (UI + API on 127.0.0.1:8333; LOCAL_PATH must be absolute).
 # DBs are auto-discovered; there is no --path.
