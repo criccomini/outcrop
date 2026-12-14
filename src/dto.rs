@@ -451,11 +451,30 @@ pub struct ManifestDiffDto {
     pub scalars: Vec<ScalarChangeDto>,
 }
 
-#[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
+/// Internal object-store listing entry shared by WAL, manifest, compactions,
+/// and compacted-SST caches.
+#[derive(Clone, Debug)]
 pub struct ObjectEntry<Id> {
     pub id: Id,
     pub size_bytes: u64,
     pub last_modified: DateTime<Utc>,
+}
+
+#[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
+pub struct WalSstDto {
+    pub id: u64,
+    pub size_bytes: u64,
+    pub last_modified: DateTime<Utc>,
+}
+
+impl From<&ObjectEntry<u64>> for WalSstDto {
+    fn from(entry: &ObjectEntry<u64>) -> Self {
+        Self {
+            id: entry.id,
+            size_bytes: entry.size_bytes,
+            last_modified: entry.last_modified,
+        }
+    }
 }
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
@@ -469,7 +488,7 @@ pub struct WalDto {
     #[schema(nullable = false)]
     pub wal_object_store_uri: Option<String>,
     /// Newest first, truncated to the requested limit.
-    pub entries: Vec<ObjectEntry<u64>>,
+    pub entries: Vec<WalSstDto>,
 }
 
 /// Aggregate view of one SST-list change: enough for a feed line.

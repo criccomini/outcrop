@@ -60,8 +60,22 @@ pub async fn get_one(
 ) -> Result<Json<CompactionDto>, ApiError> {
     let ulid = Ulid::from_string(&ulid_str)
         .map_err(|_| ApiError::BadRequest(format!("invalid compaction ULID '{ulid_str}'")))?;
-    match state.admin.read_compaction(ulid, params.version).await? {
-        Some(c) => Ok(Json(convert::compaction_dto(&c))),
+    let compaction = match params.version {
+        Some(v) => {
+            let id = ulid.to_string();
+            state
+                .compactions_version(v)
+                .await?
+                .and_then(|vc| vc.compactions.iter().find(|c| c.id == id).cloned())
+        }
+        None => state
+            .admin
+            .read_compaction(ulid, None)
+            .await?
+            .map(|c| convert::compaction_dto(&c)),
+    };
+    match compaction {
+        Some(c) => Ok(Json(c)),
         None => Err(ApiError::NotFound(format!("compaction {ulid} not found"))),
     }
 }

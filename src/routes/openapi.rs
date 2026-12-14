@@ -133,9 +133,11 @@ mod tests {
             "KeyDto",
             "CompactionWorkerDto",
             "SubcompactionDto",
+            "WalSstDto",
         ] {
             assert!(schemas.contains_key(s), "spec missing schema {s}");
         }
+        assert!(!schemas.contains_key("ObjectEntry_u64"));
         for name in ["SstViewDto", "OutputSstDto"] {
             let fields = &schemas[name]["properties"];
             assert_eq!(fields["ulid"]["type"], "string");

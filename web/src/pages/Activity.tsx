@@ -373,7 +373,7 @@ export default function Activity() {
       <div className="mt-6">
         <CompactingNow latest={live.data?.compactions} />
         {live.error && (
-          <p className="text-sm text-red-800">
+          <p className="mb-4 text-sm text-red-800">
             Couldn’t load active compactions. {live.error.message}
           </p>
         )}
@@ -403,12 +403,12 @@ export default function Activity() {
                   />
                 )}
                 {compactions.error && (
-                  <p className="text-sm text-red-800">
+                  <p className="mb-3 text-sm text-red-800">
                     Couldn’t load compaction history. {compactions.error.message}
                   </p>
                 )}
                 {gcEvents.error && (
-                  <p className="text-sm text-red-800">
+                  <p className="mb-3 text-sm text-red-800">
                     Couldn’t load observed deletions. {gcEvents.error.message}
                   </p>
                 )}

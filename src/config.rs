@@ -111,16 +111,22 @@ pub fn build_store(cfg: &StoreConfig) -> anyhow::Result<Arc<dyn ObjectStore>> {
         staged.push((key.to_uppercase(), value));
     }
 
-    staged.push(("CLOUD_PROVIDER".into(), cfg.provider.clone()));
-    let mut saved = Vec::new();
+    let mut saved = Vec::with_capacity(staged.len());
     for (key, value) in &staged {
         saved.push((key.clone(), std::env::var_os(key)));
         std::env::set_var(key, value);
     }
 
-    // Providers come from SlateDB. Skip implicit .env loading here so that
-    // building one configured store cannot leak settings into the next.
-    let result = slatedb::admin::load_object_store_from_env(Some(String::new()));
+    // Dispatch directly to SlateDB's per-provider loaders so implicit .env
+    // loading cannot leak settings from one configured store into the next.
+    let result = match cfg.provider.to_lowercase().as_str() {
+        "local" => slatedb::admin::load_local().map_err(anyhow::Error::from),
+        "memory" => slatedb::admin::load_memory().map_err(anyhow::Error::from),
+        "aws" => slatedb::admin::load_aws().map_err(anyhow::Error::from),
+        "azure" => slatedb::admin::load_azure().map_err(anyhow::Error::from),
+        "gcp" => slatedb::admin::load_gcp().map_err(anyhow::Error::from),
+        other => Err(anyhow::anyhow!("unknown provider '{other}'")),
+    };
     for (key, old) in saved.into_iter().rev() {
         match old {
             Some(v) => std::env::set_var(key, v),

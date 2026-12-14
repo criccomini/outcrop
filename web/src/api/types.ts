@@ -383,14 +383,6 @@ export interface components {
             /** @description Number of SST views, including multiple views of a shared file. */
             sst_count: number;
         };
-        ObjectEntry_u64: {
-            /** Format: int64 */
-            id: number;
-            /** Format: date-time */
-            last_modified: string;
-            /** Format: int64 */
-            size_bytes: number;
-        };
         OutputSstDto: {
             /** Format: int64 */
             est_bytes: number;
@@ -614,7 +606,7 @@ export interface components {
         };
         WalDto: {
             /** @description Newest first, truncated to the requested limit. */
-            entries: components["schemas"]["ObjectEntry_u64"][];
+            entries: components["schemas"]["WalSstDto"][];
             /** Format: int64 */
             next_wal_sst_id: number;
             /** Format: int64 */
@@ -626,6 +618,14 @@ export interface components {
             total_bytes: number;
             total_count: number;
             wal_object_store_uri?: string;
+        };
+        WalSstDto: {
+            /** Format: int64 */
+            id: number;
+            /** Format: date-time */
+            last_modified: string;
+            /** Format: int64 */
+            size_bytes: number;
         };
         WarningDto: {
             code: string;
@@ -670,7 +670,6 @@ export type ManifestDto = components['schemas']['ManifestDto'];
 export type ManifestIdDto = components['schemas']['ManifestIdDto'];
 export type ManifestSummaryDto = components['schemas']['ManifestSummaryDto'];
 export type ManifestTotals = components['schemas']['ManifestTotals'];
-export type ObjectEntry_u64 = components['schemas']['ObjectEntry_u64'];
 export type OutputSstDto = components['schemas']['OutputSstDto'];
 export type OverviewDto = components['schemas']['OverviewDto'];
 export type RangeDto = components['schemas']['RangeDto'];
@@ -698,6 +697,7 @@ export type SubcompactionDto = components['schemas']['SubcompactionDto'];
 export type TreeDto = components['schemas']['TreeDto'];
 export type VersionedCompactionsDto = components['schemas']['VersionedCompactionsDto'];
 export type WalDto = components['schemas']['WalDto'];
+export type WalSstDto = components['schemas']['WalSstDto'];
 export type WarningDto = components['schemas']['WarningDto'];
 export type $defs = Record<string, never>;
 export type operations = Record<string, never>;

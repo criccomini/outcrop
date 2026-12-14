@@ -155,7 +155,7 @@ pub struct AppState {
     compacted: CompactedCache,
     compactor_state: TtlCache<CompactorStateDto>,
     manifest_by_id: LruMap<u64, VersionedManifest>,
-    pub sst_details: LruMap<(Ulid, usize), SstDetailDto>,
+    pub sst_details: LruMap<Ulid, SstDetailDto>,
     /// Summaries are pure functions of an immutable manifest, keyed by
     /// (manifest id, requested segment index; None = root/auto).
     pub lsm_summaries: LruMap<(u64, Option<usize>), LsmSummaryDto>,
@@ -457,6 +457,25 @@ impl AppState {
         }
     }
 
+    /// One compactions version by id, served from the immutable LRU when possible.
+    /// Returns None if the version does not exist (e.g. GC'd). Never caches a miss.
+    pub async fn compactions_version(
+        &self,
+        id: u64,
+    ) -> Result<Option<Arc<VersionedCompactionsDto>>, ApiError> {
+        if let Some(cached) = self.compactions_by_id.get(&id) {
+            return Ok(Some(cached));
+        }
+        match self.admin.read_compactions(Some(id)).await? {
+            Some(version) => {
+                let dto = Arc::new(crate::convert::versioned_compactions_dto(&version));
+                self.compactions_by_id.put(id, dto.clone());
+                Ok(Some(dto))
+            }
+            None => Ok(None),
+        }
+    }
+
     /// Only list retained versions. A cached file that has since been GC'd
     /// must disappear from the history on the next listing refresh.
     pub async fn compactions(
@@ -465,6 +484,19 @@ impl AppState {
         end: Option<u64>,
         limit: u64,
     ) -> Result<Vec<Arc<VersionedCompactionsDto>>, ApiError> {
+        let width = limit.clamp(1, 200) - 1;
+        // Single-version point lookups read directly so a newly written file
+        // is never hidden behind a stale listing cache.
+        let single_id = match (start, end) {
+            (Some(s), Some(e)) if s == e => Some(s),
+            (Some(s), None) if width == 0 => Some(s),
+            (None, Some(e)) if width == 0 => Some(e),
+            _ => None,
+        };
+        if let Some(id) = single_id {
+            return Ok(self.compactions_version(id).await?.into_iter().collect());
+        }
+
         let entries = self
             .compactions_listing
             .get_with(|| self.list_entries("compactions", ".compactions", None))
@@ -474,19 +506,13 @@ impl AppState {
         };
         // With only start specified, read forwards. Otherwise anchor the
         // window at end (defaulting to the most recent version).
-        let width = limit.clamp(1, 200) - 1;
         let end = end.unwrap_or_else(|| start.map_or(latest.id, |s| s.saturating_add(width)));
         let start = start.unwrap_or(0).max(end.saturating_sub(width));
         let upper = entries.partition_point(|e| e.id <= end);
         let mut out = Vec::new();
         for entry in entries[..upper].iter().rev().take_while(|e| e.id >= start) {
-            let id = entry.id;
-            if let Some(cached) = self.compactions_by_id.get(&id) {
-                out.push(cached);
-            } else if let Some(version) = self.admin.read_compactions(Some(id)).await? {
-                // GC may run between LIST and GET. Never cache a miss.
-                let dto = Arc::new(crate::convert::versioned_compactions_dto(&version));
-                self.compactions_by_id.put(id, dto.clone());
+            // GC may run between LIST and GET. Never cache a miss.
+            if let Some(dto) = self.compactions_version(entry.id).await? {
                 out.push(dto);
             }
         }
@@ -503,11 +529,15 @@ impl AppState {
                     .read_compactor_state_view()
                     .await
                     .map_err(ApiError::from)?;
+                let compactions = view
+                    .compactions()
+                    .map(crate::convert::versioned_compactions_dto);
+                if let Some(dto) = &compactions {
+                    self.compactions_by_id.put(dto.id, Arc::new(dto.clone()));
+                }
                 Ok::<_, ApiError>(CompactorStateDto {
                     manifest_id: view.manifest().id(),
-                    compactions: view
-                        .compactions()
-                        .map(crate::convert::versioned_compactions_dto),
+                    compactions,
                 })
             })
             .await
@@ -608,6 +638,37 @@ mod tests {
         let retained = state.compactions(None, None, 2).await.unwrap();
         assert_eq!(retained.len(), 1);
         assert!(Arc::ptr_eq(&retained[0], &after[0]));
+    }
+
+    #[tokio::test]
+    async fn single_compaction_version_lookup_ignores_stale_listing_cache() {
+        use slatedb::compactor::{CompactionSpec, SourceId};
+
+        let store = Arc::new(InMemory::new());
+        let db = slatedb::Db::open("db", store.clone()).await.unwrap();
+        db.close().await.unwrap();
+        // Long TTL so the listing stays stale after a new version lands.
+        let state = AppState::new(
+            "db".into(),
+            "memory".into(),
+            store.clone(),
+            Duration::from_secs(3600),
+        );
+        let initial = state.compactions(None, None, 20).await.unwrap();
+        let next_id = initial[0].id + 1;
+
+        state
+            .admin
+            .submit_compaction(CompactionSpec::new(vec![SourceId::SortedRun(3)], 3))
+            .await
+            .unwrap();
+
+        let single = state.compactions(Some(next_id), None, 1).await.unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].id, next_id);
+
+        let cached = state.compactions_version(next_id).await.unwrap().unwrap();
+        assert!(Arc::ptr_eq(&single[0], &cached));
     }
 
     #[tokio::test]

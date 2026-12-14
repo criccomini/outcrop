@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { NavLink, Route, Routes, useNavigate, useParams } from 'react-router-dom'
+import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams } from 'react-router-dom'
 import { useDbs, useOverview } from './api/client'
 import { RefreshTimer } from './components/RefreshTimer'
 import { MobileSearch, SearchBar } from './components/SearchBar'
@@ -226,6 +226,7 @@ export default function App() {
     <Routes>
       <Route path="/" element={<Layout />} />
       <Route path="/db/:store/*" element={<Layout />} />
+      <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
   )
 }
@@ -274,7 +275,7 @@ function Layout() {
             collapsed ? 'justify-center' : 'px-4'
           }`}
         >
-          <a href="/" className="flex items-center">
+          <Link to="/" className="flex items-center">
             <img
               src={collapsed ? '/img/logo.svg' : '/img/logo-full.svg'}
               alt="SlateDB"
@@ -282,7 +283,7 @@ function Layout() {
               // backgrounds); invert it onto our light rail.
               className={collapsed ? 'h-7 invert' : 'h-7'}
             />
-          </a>
+          </Link>
         </div>
         <div className={`flex-1 overflow-y-auto ${collapsed ? 'p-2' : 'p-3'}`}>
           <SidebarNav
@@ -345,9 +346,9 @@ function Layout() {
               <path d="M3 5h14M3 10h14M3 15h14" />
             </svg>
           </button>
-          <a href="/" className="flex items-center lg:hidden">
+          <Link to="/" className="flex items-center lg:hidden">
             <img src="/img/logo-full.svg" alt="SlateDB" className="h-7" />
-          </a>
+          </Link>
           {dbId && <SearchBar key={dbId} dbId={dbId} />}
           <div className="ml-auto flex items-center gap-3">
             {dbId && (

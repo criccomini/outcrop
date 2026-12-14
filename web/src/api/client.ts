@@ -151,6 +151,7 @@ export function useLsmSummary(manifestId?: number, segment?: number) {
     queryKey: [db, 'lsm-summary', manifestId ?? 'latest', segment ?? 'auto'],
     queryFn: () => fetchJson(`${api(db)}/lsm/summary${suffix}`),
     meta: manifestId === undefined ? { live: true } : undefined,
+    staleTime: manifestId === undefined ? undefined : Infinity,
     placeholderData: keepPreviousData,
   })
 }
@@ -183,6 +184,7 @@ export function useLevelSlice(
     queryKey: [db, 'lsm-level', qs.toString()],
     queryFn: () => fetchJson(`${api(db)}/lsm/level?${qs}`),
     enabled: params !== null,
+    staleTime: Infinity, // immutable once written
   })
 }
 
@@ -295,7 +297,8 @@ export function useCompactionsVersion(id: number) {
       return list.find((v) => v.id === id)
     },
     enabled: Number.isFinite(id),
-    staleTime: Infinity, // immutable once written
+    // Immutable once present, but do not cache a miss forever.
+    staleTime: (query) => (query.state.data ? Infinity : 0),
   })
 }
 

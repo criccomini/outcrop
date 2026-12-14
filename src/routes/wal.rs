@@ -2,7 +2,7 @@ use axum::extract::Query;
 use axum::Json;
 use serde::Deserialize;
 
-use crate::dto::WalDto;
+use crate::dto::{WalDto, WalSstDto};
 use crate::error::ApiError;
 use crate::routes::DbState;
 
@@ -33,6 +33,11 @@ pub async fn wal(
         total_bytes,
         total_count: entries.len(),
         wal_object_store_uri: m.wal_object_store_uri().map(|s| s.to_string()),
-        entries: entries.iter().rev().take(limit).cloned().collect(),
+        entries: entries
+            .iter()
+            .rev()
+            .take(limit)
+            .map(WalSstDto::from)
+            .collect(),
     }))
 }

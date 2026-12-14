@@ -38,8 +38,8 @@ pub async fn get_one(
     let ulid = Ulid::from_string(&ulid_str)
         .map_err(|_| ApiError::BadRequest(format!("invalid SST ULID '{ulid_str}'")))?;
 
-    if let Some(detail) = state.sst_details.get(&(ulid, limit)) {
-        return Ok(Json(detail));
+    if let Some(detail) = state.sst_details.get(&ulid) {
+        return Ok(Json(apply_block_limit(detail, limit)));
     }
 
     let file = state.sst_reader.open(ulid).await.map_err(|e| {
@@ -88,10 +88,10 @@ pub async fn get_one(
         }),
         index: BlockIndexDto {
             total_blocks: index.len(),
-            truncated: index.len() > limit,
+            truncated: index.len() > MAX_INDEX_BLOCKS,
             blocks: index
                 .iter()
-                .take(limit)
+                .take(MAX_INDEX_BLOCKS)
                 .map(|(offset, first_key)| BlockMetaDto {
                     offset,
                     first_key: key_dto(first_key),
@@ -101,6 +101,81 @@ pub async fn get_one(
     };
 
     let detail = Arc::new(detail);
-    state.sst_details.put((ulid, limit), detail.clone());
-    Ok(Json(detail))
+    state.sst_details.put(ulid, detail.clone());
+    Ok(Json(apply_block_limit(detail, limit)))
+}
+
+fn apply_block_limit(detail: Arc<SstDetailDto>, limit: usize) -> Arc<SstDetailDto> {
+    if limit >= detail.index.blocks.len() {
+        return detail;
+    }
+    let mut sliced = (*detail).clone();
+    sliced.index.blocks.truncate(limit);
+    sliced.index.truncated = sliced.index.total_blocks > sliced.index.blocks.len();
+    Arc::new(sliced)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::DateTime;
+
+    fn sample_detail(total_blocks: usize, stored_blocks: usize) -> Arc<SstDetailDto> {
+        Arc::new(SstDetailDto {
+            ulid: Ulid::nil().to_string(),
+            location: "db/compacted/test.sst".into(),
+            size_bytes: 1024,
+            last_modified: DateTime::UNIX_EPOCH,
+            info: SstInfoDto {
+                first_key: None,
+                last_key: None,
+                index_offset: 0,
+                index_len: 0,
+                filter_offset: 0,
+                filter_len: 0,
+                stats_offset: 0,
+                stats_len: 0,
+                compression: None,
+                sst_type: "compacted".into(),
+                filter_format: "legacy".into(),
+            },
+            stats: None,
+            index: BlockIndexDto {
+                total_blocks,
+                truncated: total_blocks > stored_blocks,
+                blocks: (0..stored_blocks)
+                    .map(|i| BlockMetaDto {
+                        offset: i as u64,
+                        first_key: key_dto(&[i as u8]),
+                    })
+                    .collect(),
+            },
+        })
+    }
+
+    #[test]
+    fn block_limit_reuses_arc_or_truncates_and_updates_flag() {
+        let full = sample_detail(5, 5);
+        assert!(Arc::ptr_eq(&full, &apply_block_limit(full.clone(), 5)));
+        assert!(Arc::ptr_eq(&full, &apply_block_limit(full.clone(), 200)));
+
+        let partial = apply_block_limit(full.clone(), 2);
+        assert_eq!(partial.index.blocks.len(), 2);
+        assert_eq!(partial.index.total_blocks, 5);
+        assert!(partial.index.truncated);
+
+        let empty = apply_block_limit(full, 0);
+        assert!(empty.index.blocks.is_empty());
+        assert!(empty.index.truncated);
+
+        let capped = sample_detail(5000, MAX_INDEX_BLOCKS);
+        let unchanged = apply_block_limit(capped.clone(), MAX_INDEX_BLOCKS);
+        assert!(Arc::ptr_eq(&capped, &unchanged));
+        assert!(unchanged.index.truncated);
+
+        let sliced = apply_block_limit(capped, 200);
+        assert_eq!(sliced.index.blocks.len(), 200);
+        assert_eq!(sliced.index.total_blocks, 5000);
+        assert!(sliced.index.truncated);
+    }
 }
