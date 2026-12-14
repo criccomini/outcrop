@@ -59,13 +59,13 @@ async fn collect_gauges(state: &AppState) -> Vec<Gauge> {
                 total_bytes as f64,
             ),
             ("slatedb_l0_bytes", "Estimated L0 size", l0_bytes as f64),
-            ("slatedb_l0_count", "Number of L0 SSTs", l0_count as f64),
+            ("slatedb_l0_count", "Number of L0 SST views", l0_count as f64),
             (
                 "slatedb_sorted_run_count",
                 "Number of sorted runs",
                 run_count as f64,
             ),
-            ("slatedb_sst_count", "Total SSTs in the tree", sst_count as f64),
+            ("slatedb_sst_count", "Total SST views in the tree", sst_count as f64),
             ("slatedb_writer_epoch", "Writer epoch", dto.writer_epoch as f64),
             (
                 "slatedb_compactor_epoch",

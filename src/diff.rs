@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::convert::physical_bytes;
 use crate::dto::*;
 
 /// Diff two manifests (as DTOs), keyed by stable identifiers: L0 view ULIDs,
@@ -183,7 +184,7 @@ fn run_summary(run: &SortedRunDto) -> SortedRunSummaryDto {
 fn sst_delta(ssts: &[SstViewDto]) -> SstDeltaDto {
     SstDeltaDto {
         count: ssts.len(),
-        bytes: ssts.iter().map(|s| s.est_bytes).sum(),
+        bytes: physical_bytes(ssts),
     }
 }
 
@@ -272,7 +273,7 @@ mod tests {
     fn run(id: u32, ssts: Vec<SstViewDto>) -> SortedRunDto {
         SortedRunDto {
             id,
-            est_bytes: ssts.iter().map(|s| s.est_bytes).sum(),
+            est_bytes: physical_bytes(&ssts),
             ssts,
         }
     }
@@ -350,6 +351,51 @@ mod tests {
         assert_eq!(d.runs_changed[0].id, 1);
         assert_eq!(d.runs_changed[0].ssts_added[0].view_id, "c");
         assert_eq!(d.runs_changed[0].ssts_removed[0].view_id, "b");
+    }
+
+    #[test]
+    fn incremental_split_replaces_views_and_retains_empty_inputs() {
+        let original = sst("file", 30);
+        let a = manifest(
+            1,
+            vec![],
+            vec![run(1, vec![original.clone()]), run(2, vec![sst("other", 10)])],
+        );
+        let projection = |id: &str, start: &[u8], end: &[u8]| SstViewDto {
+            view_id: id.to_string(),
+            visible_range: Some(RangeDto {
+                start: Some(BoundDto {
+                    key: crate::convert::key_dto(start),
+                    inclusive: true,
+                }),
+                end: Some(BoundDto {
+                    key: crate::convert::key_dto(end),
+                    inclusive: false,
+                }),
+            }),
+            ..original.clone()
+        };
+        let left = projection("left", b"a", b"g");
+        let right = projection("right", b"m", b"z");
+        let b = manifest(
+            2,
+            vec![],
+            vec![run(1, vec![left.clone(), right.clone()]), run(2, vec![])],
+        );
+        let diff = diff_manifests(&a, &b);
+        assert!(diff.runs_added.is_empty() && diff.runs_removed.is_empty());
+        assert_eq!(diff.runs_changed.len(), 2);
+        let split = &diff.runs_changed[0];
+        assert_eq!(split.ssts_removed, vec![original]);
+        assert_eq!(split.ssts_added, vec![left, right]);
+        let empty = &diff.runs_changed[1];
+        assert!(empty.ssts_added.is_empty());
+        assert_eq!(empty.ssts_removed, vec![sst("other", 10)]);
+        let summary = summarize_diff(&diff);
+        assert_eq!(
+            summary.runs_changed[0].added,
+            SstDeltaDto { count: 2, bytes: 30 }
+        );
     }
 
     #[test]

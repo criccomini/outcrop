@@ -30,12 +30,14 @@ pub struct RangeDto {
     pub end: Option<BoundDto>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq, Eq, utoipa::ToSchema)]
+#[derive(Serialize, Clone, Debug, PartialEq, Eq, Hash, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SstIdDto {
     Compacted { ulid: String },
 }
 
+/// A logical view. Its size is the full physical SST estimate, even when
+/// the view exposes only a portion of the keys.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, utoipa::ToSchema)]
 pub struct SstViewDto {
     pub view_id: String,
@@ -54,6 +56,7 @@ pub struct SstViewDto {
 #[derive(Serialize, Clone, Debug, PartialEq, Eq, utoipa::ToSchema)]
 pub struct SortedRunDto {
     pub id: u32,
+    /// Estimated bytes of distinct physical files referenced by this run.
     pub est_bytes: u64,
     pub ssts: Vec<SstViewDto>,
 }
@@ -142,6 +145,7 @@ pub struct ManifestSummaryDto {
     pub compactor_epoch: u64,
     pub l0_count: usize,
     pub sorted_run_count: usize,
+    /// Number of SST views, including multiple views of a shared file.
     pub sst_count: usize,
     pub est_total_bytes: u64,
     pub checkpoint_count: usize,
@@ -167,6 +171,7 @@ pub struct OverviewDto {
     pub compactor_epoch: u64,
     pub l0_count: usize,
     pub sorted_run_count: usize,
+    /// Number of SST views, including multiple views of a shared file.
     pub sst_count: usize,
     pub l0_bytes: u64,
     pub est_total_bytes: u64,

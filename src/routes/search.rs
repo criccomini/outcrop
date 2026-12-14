@@ -34,22 +34,28 @@ fn scan_views<'a>(
     ulid: &Ulid,
     places: &mut Vec<String>,
 ) {
+    // Preserve discovery order while collapsing split views of one file.
+    let mut record = |place| {
+        if !places.contains(&place) {
+            places.push(place);
+        }
+    };
     let sep = if label.is_empty() { "" } else { " " };
     for view in l0 {
         if view.sst.id.value() == *ulid {
-            places.push(format!("SST in{sep}{label} L0"));
+            record(format!("SST in{sep}{label} L0"));
         }
         if view.id == *ulid {
-            places.push(format!("view id in{sep}{label} L0"));
+            record(format!("view id in{sep}{label} L0"));
         }
     }
     for run in runs {
         for view in run.sst_views() {
             if view.sst.id.value() == *ulid {
-                places.push(format!("SST in{sep}{label} SR {}", run.id));
+                record(format!("SST in{sep}{label} SR {}", run.id));
             }
             if view.id == *ulid {
-                places.push(format!("view id in{sep}{label} SR {}", run.id));
+                record(format!("view id in{sep}{label} SR {}", run.id));
             }
         }
     }
@@ -153,7 +159,11 @@ pub async fn search(
                     if c.id() == ulid {
                         push("job");
                     }
-                    if c.output_ssts().iter().any(|h| h.id.value() == ulid) {
+                    if c.output_ssts()
+                        .iter()
+                        .chain(c.subcompactions().iter().flat_map(|s| s.output_ssts()))
+                        .any(|h| h.id.value() == ulid)
+                    {
                         push("output");
                     }
                 }
@@ -177,4 +187,51 @@ pub async fn search(
     }
 
     Ok(Json(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slatedb::admin::AdminBuilder;
+    use slatedb::config::{FlushOptions, FlushType};
+    use slatedb::object_store::memory::InMemory;
+
+    #[tokio::test]
+    async fn repeated_physical_sst_has_one_hit_per_location() {
+        let store = Arc::new(InMemory::new());
+        let db = slatedb::Db::open("search", store.clone()).await.unwrap();
+        db.put(b"a", b"1").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+        let admin = AdminBuilder::new("search", store).build();
+        let manifest = admin.read_manifest(None).await.unwrap().unwrap();
+        let mut first = manifest.l0()[0].clone();
+        let physical = first.sst.id.value();
+        first.id = Ulid::new();
+        let mut second = first.clone();
+        second.id = Ulid::new();
+        let runs = [SortedRun::new(3, [first.clone(), second.clone()])];
+        let mut places = vec![];
+        scan_views(
+            "",
+            [&first, &second].into_iter(),
+            &runs,
+            &physical,
+            &mut places,
+        );
+        assert_eq!(places, ["SST in L0", "SST in SR 3"]);
+        places.clear();
+        scan_views(
+            "segment x",
+            std::iter::empty(),
+            &runs,
+            &second.id,
+            &mut places,
+        );
+        assert_eq!(places, ["view id in segment x SR 3"]);
+    }
 }

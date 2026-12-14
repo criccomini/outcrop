@@ -13,7 +13,7 @@
 //! resumable — progress is measured from the store, so re-running (with the
 //! same flags) tops the DB up rather than starting over.
 
-use std::collections::VecDeque;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,6 @@ use slatedb::config::{
     CheckpointOptions, CompactionWorkerOptions, CompactorOptions, FlushOptions, FlushType,
     GarbageCollectorDirectoryOptions, GarbageCollectorOptions, Settings,
 };
-use slatedb::manifest::{SortedRun, SsTableView};
 use slatedb::object_store::local::LocalFileSystem;
 use slatedb::object_store::ObjectStore;
 use slatedb::prefix_extractor::{PrefixExtractor, PrefixTarget};
@@ -597,8 +596,8 @@ const BULK_TRANCHE_BYTES: u64 = 256 << 20;
 const BULK_BATCH_BYTES: usize = 4 << 20;
 const BULK_BATCH_MAX_ENTRIES: usize = 4096;
 
-/// Live data bytes per the latest manifest: every L0 and sorted-run view
-/// across the root tree and all segments. This is what bulk seeding
+/// Live data bytes in the latest manifest, counting each physical file
+/// once across all projections and segments. This is what bulk seeding
 /// measures progress against — garbage awaiting GC doesn't inflate it, so
 /// resuming after an interruption (or a re-run with a higher target) tops
 /// the DB up correctly.
@@ -606,16 +605,11 @@ async fn live_bytes(admin: &Admin) -> anyhow::Result<u64> {
     let Some(m) = admin.read_manifest(None).await? else {
         return Ok(0);
     };
-    let mut total = 0u64;
-    let mut add = |l0: &VecDeque<SsTableView>, runs: &[SortedRun]| {
-        total += l0.iter().map(|v| v.estimate_size()).sum::<u64>();
-        total += runs.iter().map(|r| r.estimate_size()).sum::<u64>();
-    };
-    add(m.l0(), m.compacted());
-    for seg in m.segments() {
-        add(seg.l0(), seg.compacted());
-    }
-    Ok(total)
+    let mut seen = HashSet::new();
+    Ok(m.all_sst_views()
+        .filter(|v| seen.insert(v.sst.id))
+        .map(|v| v.estimate_size())
+        .sum())
 }
 
 /// Whether any compaction is currently in flight, per the compactions

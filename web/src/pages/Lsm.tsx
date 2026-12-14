@@ -161,8 +161,8 @@ export default function Lsm() {
                 title="Levels by size"
                 action={
                   <HelpTip>
-                    Bar length is proportional to level size; segments within
-                    a bar are individual SSTs. Click an SST for details.
+                    Bar length is proportional to level size. Views of the same
+                    SST share its width equally. Click a view for file details.
                   </HelpTip>
                 }
               >

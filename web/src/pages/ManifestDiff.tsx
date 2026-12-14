@@ -1,11 +1,11 @@
 import { Link, useSearchParams } from 'react-router-dom'
 import { useDbPath, useManifestDiff } from '../api/client'
 import type { SstViewDto } from '../api/types'
-import { KeyDisplay } from '../components/KeyDisplay'
 import { Panel } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'
 import { formatBytes } from '../lib/format'
 import { narrative } from '../lib/narrative'
+import { formatEffectiveRange, sstTitle } from '../lib/range'
 
 function SstChips({ ssts, tone }: { ssts: SstViewDto[]; tone: 'add' | 'del' }) {
   if (ssts.length === 0) return <span className="text-sm text-ink-5">none</span>
@@ -18,12 +18,11 @@ function SstChips({ ssts, tone }: { ssts: SstViewDto[]; tone: 'add' | 'del' }) {
       {ssts.map((s) => (
         <span
           key={s.view_id}
-          className={`rounded-md px-2 py-0.5 font-mono text-xs ${style}`}
-          title={s.view_id}
+          className={`break-all rounded-md px-2 py-0.5 font-mono text-xs ${style}`}
+          title={sstTitle(s)}
         >
-          <KeyDisplay k={s.first_key} />
-          <span className="mx-1">…</span>
-          <KeyDisplay k={s.last_key} />
+          {formatEffectiveRange(s)}
+          {s.visible_range && <span className="ml-1.5 font-sans italic">projected</span>}
           <span className="ml-1.5 opacity-70">{formatBytes(s.est_bytes)}</span>
         </span>
       ))}

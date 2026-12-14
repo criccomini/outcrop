@@ -2,6 +2,7 @@ import { Fragment, useMemo, useState } from 'react'
 import { useLevelSlice } from '../api/client'
 import type { KeyDto, LevelSummaryDto, SstViewDto } from '../api/types'
 import { formatBytes } from '../lib/format'
+import { effectiveBounds, formatEffectiveRange, sstTitle } from '../lib/range'
 import { keyText } from './KeyDisplay'
 
 const RUN_COLORS = ['#3d4856', '#5e6878', '#8b94a3', '#586e84', '#70869c']
@@ -14,14 +15,6 @@ function levelColor(level: LevelSummaryDto, index: number): string {
 
 function sstUlid(sst: SstViewDto): string {
   return sst.sst_id.ulid
-}
-
-function sstTitle(sst: SstViewDto): string {
-  return [
-    `${keyText(sst.first_key)} … ${keyText(sst.last_key)}`,
-    formatBytes(sst.est_bytes),
-    sst.view_id,
-  ].join('\n')
 }
 
 /** Bars scaled by size: how much data lives in each level. */
@@ -39,6 +32,12 @@ export function SizeView({
     <div className="space-y-1.5">
       {levels.map((level, i) => {
         const color = levelColor(level, i)
+        // Split one physical file's share of the bar equally among its views.
+        const viewCounts = new Map<string, number>()
+        for (const sst of level.ssts ?? []) {
+          const id = sstUlid(sst)
+          viewCounts.set(id, (viewCounts.get(id) ?? 0) + 1)
+        }
         return (
           <div key={level.label} className="flex items-center gap-3">
             <LevelLabel level={level} />
@@ -63,7 +62,9 @@ export function SizeView({
                       }`}
                       style={{
                         backgroundColor: color,
-                        flexGrow: Math.max(sst.est_bytes, 1),
+                        flexGrow:
+                          Math.max(sst.est_bytes, 1) /
+                          (viewCounts.get(sstUlid(sst)) ?? 1),
                       }}
                     />
                   ))
@@ -123,10 +124,12 @@ export function KeyRangeView({
       let hi = edges.length
       while (lo < hi) {
         const mid = (lo + hi) >> 1
-        if (edges[mid] <= hex) lo = mid + 1
+        if (edges[mid] < hex) lo = mid + 1
         else hi = mid
       }
-      return Math.max(lo - 1, 0) / (edges.length - 1)
+      // Sparse trees repeat bucket edges. Anchor a key at its first occurrence.
+      const bucket = edges[lo] === hex ? lo : Math.max(lo - 1, 0)
+      return bucket / (edges.length - 1)
     }
   }, [bucketKeys])
 
@@ -140,13 +143,20 @@ export function KeyRangeView({
             <div className="flex items-center gap-3">
               <LevelLabel level={level} />
               <div className="relative h-5 flex-1 overflow-hidden rounded-sm bg-surface-2">
-                {level.ssts !== undefined ? (
+                {level.sst_count === 0 ? (
+                  <span className="px-1 text-xs text-ink-5">empty</span>
+                ) : level.ssts !== undefined ? (
                   level.ssts.map((sst) => {
-                    if (!sst.first_key || !sst.last_key) return null
-                    const left = posOf(sst.first_key.hex) * 100
+                    const bounds = effectiveBounds(sst)
+                    if (!bounds) return null
+                    const minWidth = 0.4
+                    const left = Math.min(
+                      posOf(bounds.start.hex) * 100,
+                      100 - minWidth,
+                    )
                     const width = Math.max(
-                      posOf(sst.last_key.hex) * 100 - left,
-                      0.4,
+                      posOf(bounds.end.hex) * 100 - left,
+                      minWidth,
                     )
                     return (
                       <button
@@ -262,13 +272,14 @@ function BucketSlice({
                 key={sst.view_id}
                 title={sstTitle(sst)}
                 onClick={() => onSelect(ulid)}
-                className={`rounded border bg-surface-1 px-2 py-0.5 font-mono transition-colors ${
+                className={`break-all rounded border bg-surface-1 px-2 py-0.5 font-mono transition-colors ${
                   selected === ulid
                     ? 'border-accent-high text-accent-high'
                     : 'border-ink-6 text-ink-3 hover:border-accent hover:text-ink-1'
                 }`}
               >
                 …{ulid.slice(-6)} · {formatBytes(sst.est_bytes)}
+                {sst.visible_range && ` · ${formatEffectiveRange(sst)}`}
               </button>
             )
           })}

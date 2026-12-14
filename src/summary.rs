@@ -6,35 +6,40 @@ use crate::dto::{
     KeyDto, LevelSummaryDto, LsmSummaryDto, ManifestDto, SegmentMetaDto, SstViewDto, TreeDto,
 };
 
-/// Physical key bounds clamped by the view's visible range: projected
-/// views (range-cloned DBs) only read the intersection, and counting the
-/// invisible remainder would overstate depth exactly where nothing is
-/// readable. None when the SST has no recorded bounds or no visible part.
+struct EffectiveBounds<'a> {
+    start: &'a KeyDto,
+    start_inclusive: bool,
+    end: &'a KeyDto,
+    end_inclusive: bool,
+}
+
+/// Intersect the inclusive physical bounds with the projection from a
+/// range clone or incremental compaction. A projection can exclude a key
+/// even when it coincides with the first or last key in the file.
 /// Hex strings compare in byte order, so string comparison is key order.
-fn effective_bounds(sst: &SstViewDto) -> Option<(&KeyDto, &KeyDto)> {
-    let (mut f, mut l) = match (&sst.first_key, &sst.last_key) {
-        (Some(f), Some(l)) => (f, l),
-        _ => return None,
+fn effective_bounds(sst: &SstViewDto) -> Option<EffectiveBounds<'_>> {
+    let mut b = EffectiveBounds {
+        start: sst.first_key.as_ref()?,
+        start_inclusive: true,
+        end: sst.last_key.as_ref()?,
+        end_inclusive: true,
     };
     if let Some(r) = &sst.visible_range {
         if let Some(s) = &r.start {
-            if s.key.hex > l.hex || (s.key.hex == l.hex && !s.inclusive) {
-                return None;
-            }
-            if s.key.hex > f.hex {
-                f = &s.key;
+            if s.key.hex >= b.start.hex {
+                b.start = &s.key;
+                b.start_inclusive = s.inclusive;
             }
         }
         if let Some(e) = &r.end {
-            if e.key.hex < f.hex || (e.key.hex == f.hex && !e.inclusive) {
-                return None;
-            }
-            if e.key.hex < l.hex {
-                l = &e.key;
+            if e.key.hex <= b.end.hex {
+                b.end = &e.key;
+                b.end_inclusive = e.inclusive;
             }
         }
     }
-    Some((f, l))
+    (b.start.hex < b.end.hex || (b.start.hex == b.end.hex && b.start_inclusive && b.end_inclusive))
+        .then_some(b)
 }
 
 /// Levels at or below this SST count ship per-SST detail.
@@ -107,8 +112,11 @@ pub fn slice_level(
     let hits: Vec<&SstViewDto> = ssts
         .iter()
         .filter(|s| {
-            effective_bounds(s).is_some_and(|(f, l)| {
-                l.hex.as_str() >= start && end.is_none_or(|e| f.hex.as_str() <= e)
+            effective_bounds(s).is_some_and(|b| {
+                let first = b.start.hex.as_str();
+                let last = b.end.hex.as_str();
+                (last > start || (last == start && b.end_inclusive))
+                    && end.is_none_or(|e| first < e || (first == e && b.start_inclusive))
             })
         })
         .collect();
@@ -154,7 +162,7 @@ fn summarize_tree(
         .iter()
         .flat_map(|s| s.ssts.iter())
         .filter_map(effective_bounds)
-        .flat_map(|(f, l)| [f, l])
+        .flat_map(|b| [b.start, b.end])
         .collect();
     boundaries.sort_by(|a, b| a.hex.cmp(&b.hex));
     boundaries.dedup_by(|a, b| a.hex == b.hex);
@@ -166,60 +174,10 @@ fn summarize_tree(
     }
     let n = boundaries.len();
 
-    let rank_of = |hex: &str| -> usize {
-        boundaries
-            .partition_point(|k| k.hex.as_str() < hex)
-            .min(n.saturating_sub(1))
-    };
-    let bucket_of_rank = |i: usize| -> usize {
-        if n <= 1 {
-            return 0;
-        }
-        let pos = i as f64 / (n - 1) as f64;
-        ((pos * buckets as f64) as usize).min(buckets - 1)
-    };
-
     let levels = srcs
         .iter()
         .map(|src| {
-            // Coverage is the max point-depth inside each bucket: how many
-            // of the level's SSTs a read at that key must consult. Counting
-            // SSTs *touching* a bucket would inflate dense disjoint runs
-            // (many tiny SSTs per bucket) far past their true read amp of 1.
-            let mut starts = vec![0u32; n];
-            let mut ends = vec![0u32; n];
-            let mut any = false;
-            for sst in src.ssts {
-                let Some((f, l)) = effective_bounds(sst) else {
-                    continue;
-                };
-                let r0 = rank_of(&f.hex);
-                let r1 = rank_of(&l.hex).max(r0);
-                starts[r0] += 1;
-                ends[r1] += 1;
-                any = true;
-            }
-            let mut coverage = vec![0u32; buckets];
-            if any {
-                // Depth at boundary i is starts≤i minus ends<i; depth in the
-                // open gap after i is starts≤i minus ends≤i, and it applies
-                // to every bucket between boundary i and boundary i+1.
-                let mut starts_le = 0u32;
-                let mut ends_le = 0u32;
-                for i in 0..n {
-                    let prev_ends_le = ends_le;
-                    starts_le += starts[i];
-                    ends_le += ends[i];
-                    let b = bucket_of_rank(i);
-                    coverage[b] = coverage[b].max(starts_le - prev_ends_le);
-                    let gap = starts_le - ends_le;
-                    if gap > 0 && i + 1 < n {
-                        for c in &mut coverage[b..=bucket_of_rank(i + 1)] {
-                            *c = (*c).max(gap);
-                        }
-                    }
-                }
-            }
+            let coverage = level_coverage(src.ssts, &boundaries, buckets);
             LevelSummaryDto {
                 label: src.label.clone(),
                 run_id: src.run_id,
@@ -241,6 +199,57 @@ fn summarize_tree(
             .collect()
     };
     (levels, bucket_keys)
+}
+
+/// Maximum point depth per bucket. Sweep the actual keys before rounding
+/// to histogram positions. Sampling can map both ends of a short interval
+/// to one rank, but disjoint intervals must still have a depth of one.
+fn level_coverage(ssts: &[SstViewDto], boundaries: &[&KeyDto], buckets: usize) -> Vec<u32> {
+    enum Event {
+        Start(bool),
+        End(bool),
+    }
+    let mut events = Vec::with_capacity(2 * ssts.len());
+    for b in ssts.iter().filter_map(effective_bounds) {
+        events.push((&b.start.hex, Event::Start(b.start_inclusive)));
+        events.push((&b.end.hex, Event::End(b.end_inclusive)));
+    }
+    events.sort_unstable_by_key(|(key, _)| *key);
+
+    let mut coverage = vec![0u32; buckets];
+    let mut gap = 0;
+    let mut prev_bucket = 0;
+    let span = boundaries.len().saturating_sub(1).max(1);
+    for group in events.chunk_by(|a, b| a.0 == b.0) {
+        let key = group[0].0;
+        let rank = boundaries.partition_point(|k| &k.hex < key);
+        let bucket = (rank * buckets / span).min(buckets - 1);
+        if gap > 0 {
+            // The open gap ends just before this key. When the key lies
+            // exactly on a bucket edge, leave the next bucket untouched.
+            let stop = (rank * buckets).div_ceil(span).max(prev_bucket + 1);
+            for depth in &mut coverage[prev_bucket..stop] {
+                *depth = (*depth).max(gap);
+            }
+        }
+
+        // Exclusive ends leave and inclusive starts enter at this key.
+        // Inclusive ends leave and exclusive starts enter just after it.
+        let (mut incl_starts, mut excl_starts, mut incl_ends, mut excl_ends) = (0, 0, 0, 0);
+        for (_, event) in group {
+            match event {
+                Event::Start(true) => incl_starts += 1,
+                Event::Start(false) => excl_starts += 1,
+                Event::End(true) => incl_ends += 1,
+                Event::End(false) => excl_ends += 1,
+            }
+        }
+        let point = gap - excl_ends + incl_starts;
+        coverage[bucket] = coverage[bucket].max(point);
+        gap = point - incl_ends + excl_starts;
+        prev_bucket = bucket;
+    }
+    coverage
 }
 
 #[cfg(test)]
@@ -282,7 +291,11 @@ mod tests {
 
     fn run(id: u32, ssts: Vec<SstViewDto>) -> SortedRunDto {
         let est_bytes = ssts.iter().map(|s| s.est_bytes).sum();
-        SortedRunDto { id, est_bytes, ssts }
+        SortedRunDto {
+            id,
+            est_bytes,
+            ssts,
+        }
     }
 
     fn manifest(tree: TreeDto, segments: Vec<SegmentDto>) -> ManifestDto {
@@ -316,6 +329,87 @@ mod tests {
             end: end.map(bound),
         });
         s
+    }
+
+    fn projected(start: &str, start_inclusive: bool, end: &str, end_inclusive: bool) -> SstViewDto {
+        let mut view = sst("a", "z", 10);
+        view.view_id = format!("{start}-{end}");
+        view.visible_range = Some(RangeDto {
+            start: Some(BoundDto {
+                key: key(start),
+                inclusive: start_inclusive,
+            }),
+            end: Some(BoundDto {
+                key: key(end),
+                inclusive: end_inclusive,
+            }),
+        });
+        view
+    }
+
+    #[test]
+    fn adjacent_projections_share_a_boundary_without_overlapping() {
+        let left = projected("a", true, "g", false);
+        let right = projected("g", true, "z", true);
+        let t = tree(vec![], vec![run(1, vec![left, right.clone()])]);
+        let (levels, _) = summarize_tree(&t, 8, 64);
+        assert_eq!(levels[1].coverage, vec![1; 8]);
+        assert_eq!(
+            slice_level(&t, Some(1), &key("g").hex, Some(&key("z").hex), 10),
+            Some((1, vec![right]))
+        );
+    }
+
+    #[test]
+    fn split_views_leave_a_gap_and_an_empty_input_run_stays_visible() {
+        let left = projected("a", true, "g", false);
+        let right = projected("m", true, "z", true);
+        let t = tree(vec![], vec![run(1, vec![left, right]), run(2, vec![])]);
+        let (levels, _) = summarize_tree(&t, 12, 64);
+        assert_eq!(levels[1].coverage, vec![1, 1, 1, 1, 0, 0, 0, 0, 1, 1, 1, 1]);
+        assert_eq!(
+            slice_level(&t, Some(1), &key("g").hex, Some(&key("l").hex), 10),
+            Some((0, vec![]))
+        );
+        let empty = &levels[2];
+        assert_eq!(empty.run_id, Some(2));
+        assert_eq!((empty.sst_count, empty.est_bytes), (0, 0));
+        assert_eq!(empty.coverage, vec![0; 12]);
+    }
+
+    #[test]
+    fn exclusive_start_does_not_overlap_an_inclusive_end() {
+        let left = projected("a", true, "g", true);
+        let right = projected("g", false, "z", true);
+        let t = tree(vec![left.clone(), right], vec![]);
+        let (levels, _) = summarize_tree(&t, 8, 64);
+        assert_eq!(levels[0].coverage, vec![1; 8]);
+        assert_eq!(
+            slice_level(&t, None, "", Some(&key("g").hex), 10),
+            Some((1, vec![left]))
+        );
+    }
+
+    #[test]
+    fn inclusive_projections_overlap_only_at_the_shared_key() {
+        let left = projected("a", true, "g", true);
+        let right = projected("g", true, "z", true);
+        let t = tree(vec![left, right], vec![]);
+        let (levels, _) = summarize_tree(&t, 8, 64);
+        assert_eq!(levels[0].coverage, vec![1, 1, 1, 1, 2, 1, 1, 1]);
+    }
+
+    #[test]
+    fn projection_at_a_single_key_must_include_both_ends() {
+        for (start, end) in [("g", "g"), ("a", "a"), ("z", "z")] {
+            assert!(effective_bounds(&projected(start, true, end, true)).is_some());
+            assert!(effective_bounds(&projected(start, false, end, true)).is_none());
+            assert!(effective_bounds(&projected(start, true, end, false)).is_none());
+        }
+        assert!(effective_bounds(&projected("m", true, "g", true)).is_none());
+        let wide = projected("0", false, "zz", false);
+        let clipped = effective_bounds(&wide).unwrap();
+        assert!(clipped.start_inclusive && clipped.end_inclusive);
     }
 
     #[test]
@@ -365,7 +459,10 @@ mod tests {
     fn disjoint_sorted_run_depth_is_at_most_one() {
         let t = tree(
             vec![],
-            vec![run(0, vec![sst("a", "f", 5), sst("g", "m", 5), sst("n", "z", 5)])],
+            vec![run(
+                0,
+                vec![sst("a", "f", 5), sst("g", "m", 5), sst("n", "z", 5)],
+            )],
         );
         let (levels, _) = summarize_tree(&t, 12, 64);
         let sr = &levels[1];
@@ -409,9 +506,21 @@ mod tests {
         assert_eq!(edges.len(), BUCKETS + 1);
         assert_eq!(edges[0].utf8.as_deref(), Some("k000000"));
         assert_eq!(edges[BUCKETS].utf8.as_deref(), Some("k009999"));
-        // A dense disjoint run covers the whole space one deep (sampling
-        // can merge an end and the next start into one rank, reading as 2).
-        assert!(levels[1].coverage.iter().all(|&d| (1..=2).contains(&d)));
+        // Two distinct boundaries can map to one sampled rank. Disjoint
+        // files must still be one deep, even with both endpoints excluded.
+        assert_eq!(levels[1].coverage, vec![1; BUCKETS]);
+        let views = (0..5000)
+            .map(|i| {
+                projected(
+                    &format!("k{:06}", i * 2),
+                    false,
+                    &format!("k{:06}", i * 2 + 1),
+                    false,
+                )
+            })
+            .collect();
+        let (levels, _) = summarize_tree(&tree(vec![], vec![run(0, views)]), BUCKETS, 64);
+        assert_eq!(levels[1].coverage, vec![1; BUCKETS]);
     }
 
     #[test]
@@ -457,7 +566,10 @@ mod tests {
         let (total, ssts) =
             slice_level(&t, Some(7), &hex::encode("g"), Some(&hex::encode("h")), 10).unwrap();
         assert_eq!(total, 1);
-        assert_eq!(ssts[0].first_key.as_ref().unwrap().utf8.as_deref(), Some("g"));
+        assert_eq!(
+            ssts[0].first_key.as_ref().unwrap().utf8.as_deref(),
+            Some("g")
+        );
         // Unbounded end from "g" hits the last two.
         let (total, _) = slice_level(&t, Some(7), &hex::encode("g"), None, 10).unwrap();
         assert_eq!(total, 2);

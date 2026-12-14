@@ -1,6 +1,13 @@
-import type { ManifestDiffDto } from '../api/types'
+import type { ManifestDiffDto, SstDeltaDto, SstViewDto } from '../api/types'
+import { changedRunsText } from './feed'
 
 const plural = (n: number) => (n > 1 ? 's' : '')
+
+// Match diff::sst_delta. Views are counted separately, physical bytes only once.
+function sstDelta(ssts: SstViewDto[]): SstDeltaDto {
+  const sizes = new Map(ssts.map((s) => [s.sst_id.ulid, s.est_bytes]))
+  return { count: ssts.length, bytes: [...sizes.values()].reduce((a, b) => a + b, 0) }
+}
 
 /**
  * One-line human summary of a manifest diff. `at` is the transition time;
@@ -29,8 +36,14 @@ export function narrative(d: ManifestDiffDto, at?: string): string {
       parts.push(`runs added: ${d.runs_added.map((r) => `SR ${r.id}`).join(', ')}`)
     if (d.runs_removed.length)
       parts.push(`runs removed: ${d.runs_removed.map((r) => `SR ${r.id}`).join(', ')}`)
-    if (d.runs_changed.length)
-      parts.push(`${d.runs_changed.length} run${plural(d.runs_changed.length)} changed`)
+    if (d.runs_changed.length) {
+      const changes = d.runs_changed.map((r) => ({
+        id: r.id,
+        added: sstDelta(r.ssts_added),
+        removed: sstDelta(r.ssts_removed),
+      }))
+      parts.push(changedRunsText(changes))
+    }
   }
 
   if (d.checkpoints_added.length)

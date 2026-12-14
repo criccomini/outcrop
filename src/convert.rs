@@ -1,5 +1,4 @@
-use std::collections::Bound;
-use std::collections::VecDeque;
+use std::collections::{Bound, HashSet, VecDeque};
 use std::ops::RangeBounds;
 
 use slatedb::bytes::Bytes;
@@ -64,19 +63,37 @@ pub fn sst_view_dto(v: &SsTableView) -> SstViewDto {
     }
 }
 
-pub fn sorted_run_dto(run: &SortedRun) -> SortedRunDto {
+/// Incremental compaction can expose several views of one physical SST.
+/// Each distinct file still occupies its entire estimated size.
+pub fn physical_bytes<'a>(views: impl IntoIterator<Item = &'a SstViewDto>) -> u64 {
+    let mut seen = HashSet::new();
+    views
+        .into_iter()
+        .filter(|v| seen.insert(&v.sst_id))
+        .map(|v| v.est_bytes)
+        .sum()
+}
+
+fn sorted_run_dto(id: u32, ssts: Vec<SstViewDto>) -> SortedRunDto {
     SortedRunDto {
-        id: run.id,
-        est_bytes: run.estimate_size(),
-        ssts: run.sst_views().iter().map(sst_view_dto).collect(),
+        id,
+        est_bytes: physical_bytes(&ssts),
+        ssts,
     }
 }
 
-pub fn tree_dto(l0: &VecDeque<SsTableView>, compacted: &[SortedRun]) -> TreeDto {
-    let l0: Vec<SstViewDto> = l0.iter().map(sst_view_dto).collect();
-    let runs: Vec<SortedRunDto> = compacted.iter().map(sorted_run_dto).collect();
-    let l0_bytes: u64 = l0.iter().map(|s| s.est_bytes).sum();
-    let total_bytes = l0_bytes + runs.iter().map(|r| r.est_bytes).sum::<u64>();
+fn tree_dto(l0: &VecDeque<SsTableView>, compacted: &[SortedRun]) -> TreeDto {
+    let l0: Vec<_> = l0.iter().map(sst_view_dto).collect();
+    let runs: Vec<_> = compacted
+        .iter()
+        .map(|r| sorted_run_dto(r.id, r.sst_views().iter().map(sst_view_dto).collect()))
+        .collect();
+    tree_from_views(l0, runs)
+}
+
+fn tree_from_views(l0: Vec<SstViewDto>, runs: Vec<SortedRunDto>) -> TreeDto {
+    let l0_bytes = physical_bytes(&l0);
+    let total_bytes = physical_bytes(l0.iter().chain(runs.iter().flat_map(|r| &r.ssts)));
     TreeDto {
         l0,
         runs,
@@ -137,22 +154,22 @@ pub fn manifest_dto(m: &VersionedManifest) -> ManifestDto {
     }
 }
 
-/// (l0_count, run_count, sst_count, l0_bytes, total_bytes) summed over the
-/// root tree and all segment trees.
+/// Counts describe views and runs. Bytes count each physical file once,
+/// even if multiple segments reference it.
 pub fn manifest_totals(dto: &ManifestDto) -> (usize, usize, usize, u64, u64) {
     let trees = std::iter::once(&dto.tree).chain(dto.segments.iter().map(|s| &s.tree));
-    let mut l0_count = 0;
-    let mut run_count = 0;
-    let mut sst_count = 0;
-    let mut l0_bytes = 0u64;
-    let mut total_bytes = 0u64;
-    for t in trees {
-        l0_count += t.l0.len();
-        run_count += t.runs.len();
-        sst_count += t.l0.len() + t.runs.iter().map(|r| r.ssts.len()).sum::<usize>();
-        l0_bytes += t.l0_bytes;
-        total_bytes += t.total_bytes;
-    }
+    let l0 = trees.clone().flat_map(|t| &t.l0);
+    let runs = trees.flat_map(|t| &t.runs);
+    let l0_count = l0.clone().count();
+    let run_count = runs.clone().count();
+    let sst_count = l0_count + runs.clone().map(|r| r.ssts.len()).sum::<usize>();
+    let (l0_bytes, total_bytes) = if dto.segments.is_empty() {
+        (dto.tree.l0_bytes, dto.tree.total_bytes)
+    } else {
+        let l0_bytes = physical_bytes(l0.clone());
+        let total_bytes = physical_bytes(l0.chain(runs.flat_map(|r| &r.ssts)));
+        (l0_bytes, total_bytes)
+    };
     (l0_count, run_count, sst_count, l0_bytes, total_bytes)
 }
 
@@ -216,6 +233,56 @@ mod tests {
             serde_json::to_value(dto).unwrap(),
             serde_json::json!({ "kind": "compacted", "ulid": ulid.to_string() })
         );
+    }
+
+    #[test]
+    fn split_views_count_once_per_file_across_runs_and_segments() {
+        let file = SsTableId::new(ulid::Ulid::new());
+        let view = |start: &[u8], end: &[u8]| SstViewDto {
+            view_id: ulid::Ulid::new().to_string(),
+            sst_id: sst_id_dto(&file),
+            first_key: Some(key_dto(b"a")),
+            last_key: Some(key_dto(b"z")),
+            est_bytes: 50,
+            compression: None,
+            visible_range: Some(range_dto(
+                &(Bytes::copy_from_slice(start)..Bytes::copy_from_slice(end)),
+            )),
+        };
+        let run = sorted_run_dto(1, vec![view(b"a", b"g"), view(b"m", b"z")]);
+        assert_eq!(run.est_bytes, 50);
+        let other = SstViewDto {
+            sst_id: sst_id_dto(&SsTableId::new(ulid::Ulid::new())),
+            est_bytes: 20,
+            ..view(b"g", b"m")
+        };
+        let tree = tree_from_views(vec![other.clone()], vec![run]);
+        assert_eq!((tree.l0_bytes, tree.total_bytes), (20, 70));
+        let mut manifest = ManifestDto {
+            id: 1,
+            initialized: true,
+            writer_epoch: 1,
+            compactor_epoch: 1,
+            next_wal_sst_id: 1,
+            replay_after_wal_id: 0,
+            last_l0_seq: 0,
+            last_l0_clock_tick: 0,
+            recent_snapshot_min_seq: 0,
+            last_compacted_l0_sst_view_id: None,
+            wal_object_store_uri: None,
+            segment_extractor_name: None,
+            tree,
+            segments: vec![],
+            checkpoints: vec![],
+            external_dbs: vec![],
+        };
+        assert_eq!(manifest_totals(&manifest), (1, 1, 3, 20, 70));
+        manifest.segments.push(SegmentDto {
+            prefix: key_dto(b"seg/"),
+            tree: tree_from_views(vec![other, view(b"a", b"d"), view(b"e", b"f")], vec![]),
+        });
+        assert_eq!(manifest.segments[0].tree.l0_bytes, 70);
+        assert_eq!(manifest_totals(&manifest), (4, 1, 6, 70, 70));
     }
 
     #[test]

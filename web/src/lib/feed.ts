@@ -1,4 +1,9 @@
-import type { CheckpointDto, CompactionDto, DiffSummaryDto } from '../api/types'
+import type {
+  CheckpointDto,
+  CompactionDto,
+  DiffSummaryDto,
+  RunChangeSummaryDto,
+} from '../api/types'
 import { formatBytes } from './format'
 
 /** Category of a feed entry, used for the chip rail on the Activity page. */
@@ -6,6 +11,16 @@ export type FeedKind = 'flush' | 'compaction' | 'checkpoint' | 'gc' | 'clone' | 
 
 const plural = (n: number) => (n > 1 ? 's' : '')
 const sum = (ns: number[]) => ns.reduce((a, b) => a + b, 0)
+
+/** Incremental commits can rewrite views while retaining every input run. */
+export function changedRunsText(changes: RunChangeSummaryDto[]): string {
+  const runs = changes.map((r) => `SR ${r.id}`).join(', ')
+  const added = sum(changes.map((r) => r.added.count))
+  const removed = sum(changes.map((r) => r.removed.count))
+  const bytesAdded = sum(changes.map((r) => r.added.bytes))
+  const bytesRemoved = sum(changes.map((r) => r.removed.bytes))
+  return `${runs} updated (+${added} / −${removed} SST views · +${formatBytes(bytesAdded)} / −${formatBytes(bytesRemoved)})`
+}
 
 function checkpointLabel(c: CheckpointDto): string {
   return c.name ? `'${c.name}'` : c.id.slice(0, 8)
@@ -69,8 +84,12 @@ export function classify(
   if (sources.length && dests.length) {
     kinds.add('compaction')
     const bytesIn =
-      d.l0_removed.bytes + sum(d.runs_removed.map((r) => r.est_bytes))
-    const bytesOut = sum(d.runs_added.map((r) => r.est_bytes))
+      d.l0_removed.bytes +
+      sum(d.runs_removed.map((r) => r.est_bytes)) +
+      sum(d.runs_changed.map((r) => r.removed.bytes))
+    const bytesOut =
+      sum(d.runs_added.map((r) => r.est_bytes)) +
+      sum(d.runs_changed.map((r) => r.added.bytes))
     let line = `${sources.join(' + ')} → ${dests.join(', ')} · ${formatBytes(bytesIn)} in`
     if (bytesOut > 0) line += `, ${formatBytes(bytesOut)} out`
     parts.push(line)
@@ -89,7 +108,7 @@ export function classify(
     }
     if (d.runs_changed.length) {
       kinds.add('compaction')
-      parts.push(`${d.runs_changed.length} run${plural(d.runs_changed.length)} changed`)
+      parts.push(changedRunsText(d.runs_changed))
     }
   }
 
