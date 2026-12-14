@@ -1,6 +1,7 @@
 use std::collections::{Bound, HashSet, VecDeque};
 use std::ops::RangeBounds;
 
+use chrono::{DateTime, Utc};
 use slatedb::bytes::Bytes;
 use slatedb::manifest::{
     SortedRun, SsTableHandle, SsTableId, SsTableView, VersionedManifest,
@@ -180,6 +181,17 @@ pub fn output_sst_dto(h: &SsTableHandle) -> OutputSstDto {
     }
 }
 
+fn worker_dto(id: &str, heartbeat_ms: u64) -> CompactionWorkerDto {
+    let last_heartbeat = i64::try_from(heartbeat_ms)
+        .ok()
+        .filter(|&ms| ms > 0)
+        .and_then(DateTime::<Utc>::from_timestamp_millis);
+    CompactionWorkerDto {
+        worker_id: id.to_owned(),
+        last_heartbeat,
+    }
+}
+
 pub fn compaction_dto(c: &slatedb::compactor::Compaction) -> CompactionDto {
     use slatedb::compactor::SourceId;
     let spec = c.spec();
@@ -207,6 +219,16 @@ pub fn compaction_dto(c: &slatedb::compactor::Compaction) -> CompactionDto {
         destination: spec.destination(),
         bytes_processed: c.bytes_processed(),
         output_ssts: c.output_ssts().iter().map(output_sst_dto).collect(),
+        worker: c.worker().map(|w| worker_dto(&w.worker_id, w.last_heartbeat_ms)),
+        subcompactions: c
+            .subcompactions()
+            .iter()
+            .enumerate()
+            .map(|(index, sub)| SubcompactionDto {
+                index,
+                output_ssts: sub.output_ssts().iter().map(output_sst_dto).collect(),
+            })
+            .collect(),
         active: c.active(),
     }
 }
@@ -224,6 +246,21 @@ pub fn versioned_compactions_dto(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_heartbeat_omits_unset_or_unrepresentable_times() {
+        for ms in [0, i64::MAX as u64, u64::MAX] {
+            assert_eq!(
+                serde_json::to_value(worker_dto("w1", ms)).unwrap(),
+                serde_json::json!({ "worker_id": "w1" })
+            );
+        }
+        let worker = worker_dto("w1", 1_700_000_000_123);
+        assert_eq!(
+            worker.last_heartbeat.unwrap().timestamp_millis(),
+            1_700_000_000_123
+        );
+    }
 
     #[test]
     fn sst_id_preserves_compacted_wire_format() {

@@ -236,6 +236,16 @@ export interface OutputSstDto {
   est_bytes: number
 }
 
+export interface CompactionWorkerDto {
+  worker_id: string
+  last_heartbeat?: string
+}
+
+export interface SubcompactionDto {
+  index: number
+  output_ssts: OutputSstDto[]
+}
+
 export interface CompactionDto {
   id: string
   status: string
@@ -245,6 +255,8 @@ export interface CompactionDto {
   destination?: number
   bytes_processed: number
   output_ssts: OutputSstDto[]
+  worker?: CompactionWorkerDto
+  subcompactions: SubcompactionDto[]
   active: boolean
 }
 

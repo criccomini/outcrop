@@ -122,8 +122,23 @@ mod tests {
         }
         // Schemas referenced from responses must have been collected.
         let schemas = json["components"]["schemas"].as_object().unwrap();
-        for s in ["OverviewDto", "LsmSummaryDto", "ManifestDto", "ErrorDto", "KeyDto"] {
+        for s in [
+            "OverviewDto",
+            "LsmSummaryDto",
+            "ManifestDto",
+            "ErrorDto",
+            "KeyDto",
+            "CompactionWorkerDto",
+            "SubcompactionDto",
+        ] {
             assert!(schemas.contains_key(s), "spec missing schema {s}");
         }
+        let job = &schemas["CompactionDto"];
+        let fields = job["properties"].as_object().unwrap();
+        let required = job["required"].as_array().unwrap();
+        assert!(fields.contains_key("worker"));
+        assert!(!required.iter().any(|v| v == "worker"));
+        assert!(required.iter().any(|v| v == "subcompactions"));
+        assert_eq!(fields["subcompactions"]["type"], "array");
     }
 }

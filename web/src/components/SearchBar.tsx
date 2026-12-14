@@ -182,7 +182,7 @@ function SearchResults({
             {result.compactions.map((c) => (
               <li key={`${c.job_id}-${c.role}`} className="text-sm">
                 <Link
-                  to={dbUrl(dbId, `/compactions/job/${c.job_id}`)}
+                  to={dbUrl(dbId, `/compactions/job/${c.job_id}?version=${c.version}`)}
                   onClick={onNavigate}
                   className="font-mono text-xs text-accent hover:text-accent-high"
                 >

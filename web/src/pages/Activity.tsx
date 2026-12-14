@@ -148,7 +148,7 @@ function compactionJobRows(
         at,
         kind: 'compaction',
         text: compactionJobSummary(c),
-        link: { to: `/compactions/job/${c.id}`, label: 'job' },
+        link: { to: `/compactions/job/${c.id}?version=${v.id}`, label: 'job' },
         badge: c.status === 'failed' ? 'failed' : c.status,
       })
     }

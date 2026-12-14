@@ -1,7 +1,12 @@
 import { Link, useSearchParams } from 'react-router-dom'
 import { useCompactionsVersion, useDbPath } from '../api/client'
 import type { CompactionDto } from '../api/types'
-import { CompactionJobsTable, outputsText, specText } from '../components/CompactionJobs'
+import {
+  CompactionJobsTable,
+  jobOutputs,
+  outputsText,
+  specText,
+} from '../components/CompactionJobs'
 import { Panel } from '../components/Panel'
 import { StatusBadge } from '../components/StatusBadge'
 import { formatBytes } from '../lib/format'
@@ -9,6 +14,21 @@ import { formatBytes } from '../lib/format'
 interface JobChange {
   job: CompactionDto
   changes: string[]
+}
+
+// A worker can release or reclaim a job without changing any output files.
+// Compare the files and their finalization state independently of the label.
+function outputsChanged(a: CompactionDto, b: CompactionDto): boolean {
+  if (a.output_ssts.length !== b.output_ssts.length) return true
+  const before = jobOutputs(a)
+  const after = jobOutputs(b)
+  return (
+    before.length !== after.length ||
+    before.some(
+      (o, i) =>
+        o.sst_id.ulid !== after[i].sst_id.ulid || o.est_bytes !== after[i].est_bytes,
+    )
+  )
 }
 
 /** Job-level diff of two immutable .compactions versions, keyed by ULID. */
@@ -27,12 +47,29 @@ function diffVersions(
     }
     const changes: string[] = []
     if (old.status !== job.status) changes.push(`status ${old.status} → ${job.status}`)
+    if (old.worker?.worker_id !== job.worker?.worker_id)
+      changes.push(
+        `worker ${old.worker?.worker_id ?? 'none'} → ${job.worker?.worker_id ?? 'none'}`,
+      )
     if (old.bytes_processed !== job.bytes_processed)
       changes.push(
         `processed ${formatBytes(old.bytes_processed)} → ${formatBytes(job.bytes_processed)}`,
       )
-    if (outputsText(old) !== outputsText(job))
-      changes.push(`outputs ${outputsText(old)} → ${outputsText(job)}`)
+    const oldCount = old.subcompactions?.length ?? 0
+    const count = job.subcompactions?.length ?? 0
+    if (oldCount !== count) changes.push(`subcompactions ${oldCount} → ${count}`)
+    if (outputsChanged(old, job)) {
+      const before = outputsText(old)
+      const after = outputsText(job)
+      // Different files can have the same count and rounded total.
+      changes.push(before === after ? 'output SSTs changed' : `outputs ${before} → ${after}`)
+    }
+    // Preserve millisecond precision when a heartbeat is the only update.
+    if (!changes.length && old.worker?.last_heartbeat !== job.worker?.last_heartbeat) {
+      changes.push(
+        `heartbeat ${old.worker?.last_heartbeat ?? 'none'} → ${job.worker?.last_heartbeat ?? 'none'}`,
+      )
+    }
     if (changes.length > 0) changed.push({ job, changes })
   }
   const inB = new Set(b.map((c) => c.id))
@@ -111,7 +148,7 @@ export default function CompactionsDiff() {
                   {added.length === 0 ? (
                     <span className="text-sm text-ink-5">none</span>
                   ) : (
-                    <CompactionJobsTable jobs={added} />
+                    <CompactionJobsTable jobs={added} version={b} />
                   )}
                 </Panel>
                 <Panel title={`Jobs changed (${changed.length})`}>
@@ -129,9 +166,12 @@ export default function CompactionsDiff() {
                           <span className="min-w-0 text-sm text-ink-3">
                             {changes.join('; ')}
                           </span>
-                          <span className="ml-auto shrink-0 font-mono text-xs text-ink-5">
+                          <Link
+                            to={dbPath(`/compactions/job/${job.id}?version=${b}`)}
+                            className="ml-auto shrink-0 font-mono text-xs text-accent hover:text-accent-high"
+                          >
                             {job.id}
-                          </span>
+                          </Link>
                         </li>
                       ))}
                     </ol>
@@ -141,7 +181,7 @@ export default function CompactionsDiff() {
                   {removed.length === 0 ? (
                     <span className="text-sm text-ink-5">none</span>
                   ) : (
-                    <CompactionJobsTable jobs={removed} />
+                    <CompactionJobsTable jobs={removed} version={a} />
                   )}
                 </Panel>
               </>

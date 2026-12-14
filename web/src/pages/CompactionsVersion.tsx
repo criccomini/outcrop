@@ -37,7 +37,7 @@ export default function CompactionsVersion({ id }: { id: string }) {
                   </span>
                 }
               >
-                <CompactionJobsTable jobs={vc.compactions} />
+                <CompactionJobsTable jobs={vc.compactions} version={vc.id} />
               </Panel>
             )
           }

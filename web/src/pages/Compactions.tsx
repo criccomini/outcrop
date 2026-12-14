@@ -1,14 +1,10 @@
 import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { useCompactions, useCompactorState, useDbPath } from '../api/client'
-import { outputsText, specText } from '../components/CompactionJobs'
+import { JobCells, JobHeaders, jobColumns } from '../components/CompactionJobs'
 import { HelpTip } from '../components/HelpTip'
-import { keyText } from '../components/KeyDisplay'
 import { Panel } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'
-import { StatusBadge } from '../components/StatusBadge'
-import { formatBytes, formatRelative, formatTime } from '../lib/format'
-import { ulidTimeMs } from '../lib/ulid'
 
 export default function Compactions() {
   const stateQuery = useCompactorState()
@@ -48,11 +44,7 @@ export default function Compactions() {
       <div className="mt-6">
         <QueryGate query={historyQuery}>
           {(history) => {
-            const anySegment = history.some((vc) =>
-              vc.compactions.some((c) => c.segment),
-            )
-            // checkbox + Started/Status/Spec/(Segment)/Processed/Outputs/ID
-            const jobCols = 6 + (anySegment ? 1 : 0)
+            const columns = jobColumns(history.flatMap((vc) => vc.compactions))
             return (
               <Panel
                 action={
@@ -74,13 +66,7 @@ export default function Compactions() {
                     <thead>
                       <tr className="text-left text-xs font-semibold uppercase tracking-wider text-ink-5">
                         <th className="pb-2 pr-2"></th>
-                        <th className="pb-2 pr-4">Started</th>
-                        <th className="pb-2 pr-4">Status</th>
-                        <th className="pb-2 pr-4">Spec</th>
-                        {anySegment && <th className="pb-2 pr-4">Segment</th>}
-                        <th className="pb-2 pr-4">Processed</th>
-                        <th className="pb-2 pr-4">Outputs</th>
-                        <th className="pb-2">ID</th>
+                        <JobHeaders columns={columns} />
                       </tr>
                     </thead>
                     {history.map((vc) => (
@@ -94,7 +80,7 @@ export default function Compactions() {
                               className="accent-[#b26844]"
                             />
                           </td>
-                          <td colSpan={jobCols} className="py-2">
+                          <td colSpan={columns.labels.length} className="py-2">
                             <Link
                               to={dbPath(`/compactions/${vc.id}`)}
                               className="font-mono text-accent hover:text-accent-high"
@@ -110,45 +96,16 @@ export default function Compactions() {
                             </span>
                           </td>
                         </tr>
-                        {vc.compactions.map((c) => {
-                          const at = ulidTimeMs(c.id)
-                          const iso =
-                            at !== null ? new Date(at).toISOString() : undefined
-                          return (
-                            <tr key={c.id} className="border-t border-ink-7/30">
-                              <td className="pr-2"></td>
-                              <td
-                                className="py-1.5 pr-4 text-ink-3"
-                                title={iso ? formatTime(iso) : undefined}
-                              >
-                                {iso ? formatRelative(iso) : '—'}
-                              </td>
-                              <td className="py-1.5 pr-4">
-                                <StatusBadge status={c.status} />
-                              </td>
-                              <td className="py-1.5 pr-4 font-mono text-xs">
-                                {specText(c)}
-                              </td>
-                              {anySegment && (
-                                <td className="py-1.5 pr-4 font-mono text-xs text-ink-4">
-                                  {c.segment ? keyText(c.segment) : '—'}
-                                </td>
-                              )}
-                              <td className="py-1.5 pr-4">
-                                {formatBytes(c.bytes_processed)}
-                              </td>
-                              <td className="py-1.5 pr-4">{outputsText(c)}</td>
-                              <td className="py-1.5 font-mono text-xs">
-                                <Link
-                                  to={dbPath(`/compactions/job/${c.id}`)}
-                                  className="text-accent hover:text-accent-high"
-                                >
-                                  {c.id}
-                                </Link>
-                              </td>
-                            </tr>
-                          )
-                        })}
+                        {vc.compactions.map((job) => (
+                          <tr key={job.id} className="border-t border-ink-7/30">
+                            <td className="pr-2"></td>
+                            <JobCells
+                              job={job}
+                              columns={columns}
+                              version={vc === history[0] && job.active ? undefined : vc.id}
+                            />
+                          </tr>
+                        ))}
                       </tbody>
                     ))}
                   </table>

@@ -305,14 +305,17 @@ export function useCompactions(limit = 20) {
   })
 }
 
-/** One compactor job by ULID, at its latest recorded state. */
-export function useCompactionJob(ulid: string) {
+/** Poll the live job unless the link points at an immutable file version. */
+export function useCompactionJob(ulid: string, version?: number) {
   const db = useDbId()
+  const suffix = version === undefined ? '' : `?version=${version}`
   return useQuery<CompactionDto, ApiRequestError>({
-    queryKey: [db, 'compaction-job', ulid],
-    queryFn: () => fetchJson(`${api(db)}/compactions/${ulid}`),
-    meta: { live: true }, // active jobs keep updating
-    enabled: ulid !== '',
+    queryKey: [db, 'compaction-job', ulid, version ?? 'latest'],
+    queryFn: () => fetchJson(`${api(db)}/compactions/${ulid}${suffix}`),
+    meta: version === undefined ? { live: true } : undefined,
+    staleTime: version === undefined ? undefined : Infinity,
+    // The next finished job can evict this one from the live file.
+    enabled: (query) => ulid !== '' && query.state.data?.active !== false,
   })
 }
 

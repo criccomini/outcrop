@@ -316,6 +316,20 @@ pub struct OutputSstDto {
 }
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
+pub struct CompactionWorkerDto {
+    pub worker_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat: Option<DateTime<Utc>>,
+}
+
+#[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
+pub struct SubcompactionDto {
+    /// Zero-based position within the job.
+    pub index: usize,
+    pub output_ssts: Vec<OutputSstDto>,
+}
+
+#[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct CompactionDto {
     pub id: String,
     pub status: String,
@@ -327,6 +341,10 @@ pub struct CompactionDto {
     pub destination: Option<u32>,
     pub bytes_processed: u64,
     pub output_ssts: Vec<OutputSstDto>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub worker: Option<CompactionWorkerDto>,
+    /// Worker progress may be available before the job's final outputs.
+    pub subcompactions: Vec<SubcompactionDto>,
     pub active: bool,
 }
 
