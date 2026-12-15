@@ -428,6 +428,12 @@ impl AppState {
         self.manifest_entries_matching(|_| true).await
     }
 
+    /// Bypass the manifest listing TTL once when an on-demand lookup may have
+    /// missed a freshly written manifest.
+    pub async fn refresh_manifest_entries(&self) -> Result<Arc<Vec<ObjectEntry<u64>>>, ApiError> {
+        self.manifest_entries_matching(|_| false).await
+    }
+
     /// Checkpoint availability must be evaluated against a listing that
     /// includes the manifest describing the checkpoints. Either cache can
     /// refresh first. If the LIST is ahead, use its newest immutable version;
@@ -726,6 +732,39 @@ impl AppState {
         id: u64,
     ) -> Result<Option<Arc<VersionedCompactionsDto>>, ApiError> {
         self.load_compactions_version(id, None).await
+    }
+
+    /// Like [`compactions_version`], but enriches `last_modified` via `HEAD`
+    /// when the version was not already populated from a listing.
+    pub async fn compactions_version_timed(
+        &self,
+        id: u64,
+    ) -> Result<Option<Arc<VersionedCompactionsDto>>, ApiError> {
+        let Some(dto) = self.compactions_version(id).await? else {
+            return Ok(None);
+        };
+        if dto.last_modified.is_some() {
+            return Ok(Some(dto));
+        }
+        let path = self
+            .root_path
+            .clone()
+            .join("compactions")
+            .join(format!("{id:020}.compactions"));
+        let modified = match self.object_store.head(&path).await {
+            Ok(meta) => Some(meta.last_modified),
+            Err(slatedb::object_store::Error::NotFound { .. }) => None,
+            Err(e) => {
+                tracing::debug!("reading metadata for '{path}': {e}");
+                return Err(ApiError::Internal(
+                    "error reading compactions metadata".into(),
+                ));
+            }
+        };
+        match modified {
+            Some(at) => self.load_compactions_version(id, Some(at)).await,
+            None => Ok(Some(dto)),
+        }
     }
 
     async fn load_compactions_version(

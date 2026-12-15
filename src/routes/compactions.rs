@@ -3,12 +3,14 @@ use std::sync::Arc;
 
 use axum::extract::{Path, Query};
 use axum::Json;
+use chrono::{DateTime, Utc};
 use serde::Deserialize;
-use slatedb::manifest::{SortedRun, SsTableView};
+use slatedb::manifest::{SortedRun, SsTableView, VersionedManifest};
 use ulid::Ulid;
 
 use crate::dto::{
-    CompactionDto, CompactionInputDto, CompactorStateDto, SourceDto, VersionedCompactionsDto,
+    CompactionDto, CompactionInputDto, CompactorStateDto, ObjectEntry, SourceDto,
+    VersionedCompactionsDto,
 };
 use crate::error::ApiError;
 use crate::routes::DbState;
@@ -121,6 +123,78 @@ fn source_bytes(
     Some(bytes)
 }
 
+/// Cap how many same-timestamp manifests we inspect when an object store
+/// reports coarse (e.g. 1-second) `LastModified` timestamps.
+const MAX_INPUT_CANDIDATES: usize = 16;
+
+fn candidate_manifests(
+    entries: &[ObjectEntry<u64>],
+    submitted: Option<DateTime<Utc>>,
+    ulid_ms: i64,
+) -> Vec<u64> {
+    let Some(last_idx) = entries.iter().rposition(|e| match submitted {
+        Some(at) => e.last_modified <= at,
+        None => e.last_modified.timestamp_millis() <= ulid_ms,
+    }) else {
+        return Vec::new();
+    };
+    let t_max = entries[last_idx].last_modified;
+    let first_tie = entries[..=last_idx]
+        .iter()
+        .rposition(|e| e.last_modified != t_max)
+        .map_or(0, |i| i + 1);
+    let tied = &entries[first_tie..=last_idx];
+    // On coarse 1-second stores (or same-tick commits), a manifest sharing the
+    // submission timestamp can already be the post-compaction commit. Prefer
+    // the immediately preceding manifest when there is a tie or same-tick match.
+    let same_tick = match submitted {
+        Some(at) => t_max == at,
+        None => {
+            t_max.timestamp_millis() == ulid_ms
+                || (t_max.timestamp_subsec_nanos() == 0
+                    && t_max.timestamp() == ulid_ms.div_euclid(1000))
+        }
+    };
+    let mut ids = Vec::with_capacity(tied.len() + 1);
+    if (tied.len() > 1 || same_tick) && first_tie > 0 {
+        ids.push(entries[first_tie - 1].id);
+    }
+    ids.extend(tied.iter().map(|e| e.id));
+    ids.truncate(MAX_INPUT_CANDIDATES);
+    ids
+}
+
+fn segment_tree<'a>(
+    manifest: &'a VersionedManifest,
+    prefix: Option<&[u8]>,
+) -> Option<(&'a VecDeque<SsTableView>, &'a [SortedRun])> {
+    match prefix {
+        Some(prefix) => {
+            let segment = manifest
+                .segments()
+                .iter()
+                .find(|s| s.prefix().as_ref() == prefix)?;
+            Some((segment.l0(), segment.compacted()))
+        }
+        None => Some((manifest.l0(), manifest.compacted())),
+    }
+}
+
+fn contains_outputs(job: &CompactionDto, runs: &[SortedRun]) -> bool {
+    let outputs: HashSet<Ulid> = job
+        .output_ssts
+        .iter()
+        .chain(job.subcompactions.iter().flat_map(|s| &s.output_ssts))
+        .filter_map(|o| o.ulid.parse().ok())
+        .collect();
+    if outputs.is_empty() {
+        return false;
+    }
+    runs.iter()
+        .flat_map(SortedRun::sst_views)
+        .any(|v| outputs.contains(&v.sst.id.value()))
+}
+
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct InputParams {
@@ -143,7 +217,7 @@ pub async fn input(
     let id = ulid.to_string();
     let missing = || ApiError::NotFound(format!("input estimate unavailable for compaction {id}"));
     let snapshot = state
-        .compactions_version(params.version)
+        .compactions_version_timed(params.version)
         .await?
         .ok_or_else(missing)?;
     let job = snapshot
@@ -151,36 +225,48 @@ pub async fn input(
         .iter()
         .find(|job| job.id == id)
         .ok_or_else(missing)?;
+    let prefix = job
+        .segment
+        .as_ref()
+        .map(|key| hex::decode(&key.hex).map_err(|_| missing()))
+        .transpose()?;
 
     // A destination can reuse an input run ID. Look up the tree at submission,
     // falling back to the job's creation time if that transition aged out.
-    let entries = state.manifest_entries().await?;
     let submitted = snapshot.last_modified.filter(|_| job.status == "submitted");
-    let entry = entries
-        .iter()
-        .rev()
-        .find(|e| match submitted {
-            Some(at) => e.last_modified <= at,
-            None => e.last_modified.timestamp_millis() <= ulid.timestamp_ms() as i64,
-        })
-        .ok_or_else(missing)?;
-    let manifest = state.manifest_by_id(entry.id).await?.ok_or_else(missing)?;
-    let (l0, runs) = match &job.segment {
-        Some(key) => {
-            let prefix = hex::decode(&key.hex).map_err(|_| missing())?;
-            let segment = manifest
-                .segments()
-                .iter()
-                .find(|s| s.prefix().as_ref() == prefix.as_slice())
-                .ok_or_else(missing)?;
-            (segment.l0(), segment.compacted())
+    let ulid_ms = ulid.timestamp_ms() as i64;
+    let mut entries = state.manifest_entries().await?;
+    for attempt in 0..2 {
+        for manifest_id in candidate_manifests(&entries, submitted, ulid_ms) {
+            let Some(manifest) = state.manifest_by_id(manifest_id).await? else {
+                continue;
+            };
+            let Some((l0, runs)) = segment_tree(&manifest, prefix.as_deref()) else {
+                continue;
+            };
+            if contains_outputs(job, runs) {
+                continue;
+            }
+            if let Some(est_bytes) = source_bytes(&job.sources, l0, runs) {
+                return Ok(Json(CompactionInputDto {
+                    manifest_id,
+                    est_bytes,
+                }));
+            }
         }
-        None => (manifest.l0(), manifest.compacted()),
-    };
-    Ok(Json(CompactionInputDto {
-        manifest_id: entry.id,
-        est_bytes: source_bytes(&job.sources, l0, runs).ok_or_else(missing)?,
-    }))
+        // If the cached listing hasn't seen past the job's submission time yet,
+        // refresh once so a newly flushed manifest isn't hidden behind the TTL.
+        let listing_could_be_stale = entries.last().is_none_or(|e| match submitted {
+            Some(at) => e.last_modified <= at,
+            None => e.last_modified.timestamp_millis() <= ulid_ms,
+        });
+        if attempt == 0 && listing_could_be_stale {
+            entries = state.refresh_manifest_entries().await?;
+        } else {
+            break;
+        }
+    }
+    Err(missing())
 }
 
 #[cfg(test)]
@@ -248,6 +334,120 @@ mod tests {
         );
         assert_eq!(source_bytes(&sources, &l0, &[]), None);
         assert_eq!(source_bytes(&sources, m.l0(), &runs), None);
+    }
+
+    #[tokio::test]
+    async fn input_refreshes_stale_manifest_listing_and_enriches_uncached_version() {
+        let store = Arc::new(InMemory::new());
+        let db = slatedb::Db::open("db", store.clone()).await.unwrap();
+        let state = Arc::new(AppState::new(
+            "db".into(),
+            "memory".into(),
+            store,
+            Duration::from_secs(3600),
+        ));
+        // Warm the manifest listing cache BEFORE the L0 flush lands.
+        let before = state.manifest_entries().await.unwrap();
+        let before_id = before.last().unwrap().id;
+
+        db.put(b"k", b"v").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+
+        let m = state.admin.read_manifest(None).await.unwrap().unwrap();
+        assert!(m.id() > before_id);
+        let view = &m.l0()[0];
+        let job = state
+            .admin
+            .submit_compaction(CompactionSpec::new(vec![SourceId::SstView(view.id)], 1))
+            .await
+            .unwrap();
+        let version = state
+            .admin
+            .read_compactor_state_view()
+            .await
+            .unwrap()
+            .compactions()
+            .unwrap()
+            .id();
+        // Do NOT call state.compactions() first: the new version is uncached (no last_modified yet).
+        let estimate = input(
+            DbState(state.clone()),
+            Path(("default:db".into(), job.id().to_string())),
+            Query(InputParams { version }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(estimate.manifest_id, m.id());
+        assert_eq!(estimate.est_bytes, view.estimate_size());
+        // HEAD enriched the cached compactions version with its write time.
+        assert!(state
+            .compactions_version(version)
+            .await
+            .unwrap()
+            .unwrap()
+            .last_modified
+            .is_some());
+
+        // A manifest containing any of the job's output SSTs must be rejected as post-compaction.
+        let mut dto = crate::convert::compaction_dto(&job);
+        dto.output_ssts.push(crate::dto::OutputSstDto {
+            ulid: view.sst.id.value().to_string(),
+            est_bytes: view.estimate_size(),
+        });
+        assert!(contains_outputs(&dto, &[SortedRun::new(1, [view.clone()])]));
+    }
+
+    #[test]
+    fn candidate_manifests_prefer_pre_compaction_entries_on_coarse_timestamps() {
+        let ts = |secs: i64, ms: u32| DateTime::from_timestamp(secs, ms * 1_000_000).unwrap();
+        let entry = |id: u64, at: DateTime<Utc>| ObjectEntry {
+            id,
+            size_bytes: 1,
+            last_modified: at,
+        };
+        // Normal millisecond store: unique manifest strictly before submission.
+        let ms_entries = [
+            entry(1, ts(100, 100)),
+            entry(2, ts(100, 200)),
+            entry(3, ts(100, 400)),
+        ];
+        assert_eq!(
+            candidate_manifests(&ms_entries, Some(ts(100, 300)), 100_300),
+            vec![2]
+        );
+
+        // Coarse 1-second store (e.g. S3): pre-compaction flush (id 2), submission,
+        // and post-compaction commit (id 3) all share 101.000Z.
+        let s3_entries = [
+            entry(1, ts(100, 0)),
+            entry(2, ts(101, 0)),
+            entry(3, ts(101, 0)),
+        ];
+        assert_eq!(
+            candidate_manifests(&s3_entries, Some(ts(101, 0)), 101_200),
+            vec![1, 2, 3]
+        );
+        // Same-second fallback via ULID timestamp (e.g. submitted version aged out).
+        assert_eq!(
+            candidate_manifests(&s3_entries, None, 101_200),
+            vec![1, 2, 3]
+        );
+        // Single entry in the same whole second as submission/ULID: try preceding first.
+        let single_same_sec = [entry(1, ts(100, 0)), entry(2, ts(101, 0))];
+        assert_eq!(
+            candidate_manifests(&single_same_sec, Some(ts(101, 0)), 101_200),
+            vec![1, 2]
+        );
+        assert_eq!(
+            candidate_manifests(&single_same_sec, None, 101_200),
+            vec![1, 2]
+        );
     }
 
     #[tokio::test]
