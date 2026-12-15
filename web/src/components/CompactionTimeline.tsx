@@ -24,7 +24,7 @@ export function CompactionTimeline({ rows, now, ...actions }: Actions & { rows: 
   const [seconds, setSeconds] = useState(30)
   const [selected, setSelected] = useState<number>()
   const [hover, setHover] = useState<string>()
-  const { start, end, lanes, runs, times } = compactionTimeline(rows, seconds, now)
+  const { start, end, hasHistory, lanes, runs, times } = compactionTimeline(rows, seconds, now)
   const at = selected !== undefined && times.includes(selected) ? selected : times.at(-1)
   const position = (ms: number) => Math.max(0, Math.min(100, (ms - start) / (end - start) * 100))
   const phases: Phase[] = ['queued', 'running', 'commit']
@@ -39,7 +39,7 @@ export function CompactionTimeline({ rows, now, ...actions }: Actions & { rows: 
         <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">Compaction timeline</h2>
         <SegmentedControl label="Timeline range" options={[10, 30, 60]} value={seconds} onChange={setSeconds} format={n => n === 60 ? '1m' : n + 's'} />
       </div>
-      {!lanes.length ? (
+      {!hasHistory ? (
         <p className="py-6 text-sm text-ink-4">No timed job transitions in the retained versions.</p>
       ) : (
         <>
@@ -68,6 +68,11 @@ export function CompactionTimeline({ rows, now, ...actions }: Actions & { rows: 
               </>
             )}
             <div className="border-t border-ink-7/70">
+              {!lanes.length && (
+                <div className="relative grid h-24 place-items-center border-b border-ink-7/70 text-center text-xs text-ink-4">
+                  <span className="bg-surface-1 px-2">No compactions in the last {seconds} seconds.</span>
+                </div>
+              )}
               {lanes.map(lane => (
                 <div key={lane.id} className="relative border-b border-ink-7/70" style={{ height: lane.tracks * 26 + 12 }}>
                   <span title={lane.label} className={`absolute top-1/2 right-full mr-1.5 -translate-y-1/2 truncate font-mono text-[11px] font-medium sm:mr-3 sm:text-xs ${wide ? 'max-w-14 sm:max-w-24' : 'max-w-9 sm:max-w-12'}`}>

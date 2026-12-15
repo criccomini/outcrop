@@ -15,7 +15,7 @@ test('one job, one bar, first observed transition times, no duration from repeat
   const versions = ['submitted', 'scheduled', 'running', 'running', 'compacted', 'completed', 'completed']
     .map((s, i) => v(i, [0, 6, 1892, 1900, 1907, 2646, 9000][i], job('a', s)))
   const { lanes, runs, end } = chart(...versions)
-  assert.equal(end, 3000)
+  assert.equal(end, 15_000)
   const [bar] = lanes[0].bars
   assert.equal(lanes[0].bars.length, 1)
   assert.equal(bar.row.steps.length, 5)
@@ -78,14 +78,32 @@ test('missing versions, missing clocks and clock regression do not create fictio
   assert.deepEqual(chart().lanes, [])
 })
 
-test('an idle window anchors on work, keeps jobs crossing the edge and skips older jobs', () => {
-  const { start, lanes, times } = chart(
-    v(1, 100, job('a', 'running')), v(2, 200, job('a', 'completed')),
-    v(3, 300, job('b', 'running')), v(4, 50_000, job('b', 'compacted')),
-  )
-  assert.equal(start, 20_000)
-  assert.equal(lanes[0].bars.length, 1)
-  assert.deepEqual(times, [300])
+test('the idle window advances between polls without lengthening completed jobs', () => {
+  const rows = jobHistory([v(2, 4_500, job('a', 'completed')), v(1, 2000, job('a', 'running'))])
+  const first = compactionTimeline(rows, 10, 11_500)
+  const next = compactionTimeline(rows, 10, 12_500)
+  assert.equal(next.end - first.end, 1000)
+  assert.equal(next.start, 2500)
+  assert.deepEqual(next.times, [2000])
+  assert.equal(next.lanes[0].bars[0].end, 4500)
+  const idle = compactionTimeline(rows, 10, 15_500)
+  assert.equal(idle.end, 15_500)
+  assert.equal(idle.hasHistory, true)
+  assert.deepEqual(idle.lanes, [])
+  assert.deepEqual(idle.times, [])
+  assert.equal(compactionTimeline(rows, 30, 15_500).lanes.length, 1)
+})
+
+test('finishing a job and filtering out the active segment do not rewind the clock', () => {
+  const running = v(1, 1000, job('a', 'running'))
+  const active = jobHistory([running])
+  const latest = v(2, 3500, job('a', 'completed'), job('b', 'running', 't01/'))
+  const rows = jobHistory([latest, running])
+  const idleSegment = rows.filter(row => row.segment === 't00/')
+  assert.equal(compactionTimeline(active, 30, 5000).end, 5000)
+  assert.equal(compactionTimeline(idleSegment, 30, 6000).end, 6000)
+  assert.equal(compactionTimeline(rows, 30, 6000).end, 6000)
+  assert.equal(compactionTimeline(idleSegment, 30, 6000).runs[0].end, 3500)
 })
 
 test('mixed sources, drains and root or binary segments keep their identity', () => {
@@ -116,5 +134,7 @@ test('a point-in-time snapshot can provide job details without any timing metada
   assert.equal(row.steps.length, 1)
   assert.equal(row.live, true)
   assert.equal(row.version, 4)
-  assert.deepEqual(compactionTimeline([row], 30, 100).runs, [])
+  const timeline = compactionTimeline([row], 30, 100)
+  assert.equal(timeline.hasHistory, false)
+  assert.deepEqual(timeline.runs, [])
 })

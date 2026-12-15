@@ -144,9 +144,9 @@ function jobBars(row: JobHistory, now: number) {
 
 export function compactionTimeline(rows: JobHistory[], seconds: number, now: number) {
   const bars = rows.flatMap(row => jobBars(row, now)).sort((a, b) => a.start - b.start)
-  // Keep the latest work visible on an idle database, even after a long gap.
-  const last = bars.reduce((max, bar) => Math.max(max, bar.end), 0)
-  const end = rows.some(row => row.live) ? last : Math.ceil(last / 1000) * 1000
+  // Keep the window moving between polls, even when every job has finished.
+  // A fresh snapshot may be slightly newer than the last client clock tick.
+  const end = bars.reduce((max, bar) => Math.max(max, bar.end), now)
   const start = end - seconds * 1000
   const lanes = new Map<string, Lane>()
   const runs: WorkerRun[] = []
@@ -174,7 +174,7 @@ export function compactionTimeline(rows: JobHistory[], seconds: number, now: num
   }
   runs.sort((a, b) => a.start - b.start || a.row.segmentId.localeCompare(b.row.segmentId))
   const times = [...new Set(runs.map(r => r.start))]
-  return { start, end, lanes: [...lanes.values()].sort((a, b) => a.id.localeCompare(b.id)), runs, times }
+  return { start, end, hasHistory: bars.length > 0, lanes: [...lanes.values()].sort((a, b) => a.id.localeCompare(b.id)), runs, times }
 }
 
 // Show workers already running when another one starts. Align their actual
