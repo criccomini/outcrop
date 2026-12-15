@@ -56,16 +56,9 @@ export function WalSstDrawer({ entry, wal, now, onClose }: {
           #{wal.manifest_id}
         </Link>
       </Row>
-      <p className="mt-2 text-sm leading-5 text-ink-3">
-        {pending ? (
-          <>
-            {entry.id >= wal.next_wal_sst_id && 'This file is newer than the manifest. '}
-            On restart, the writer would replay this file into memory because its ID is above the watermark.
-          </>
-        ) : (
-          <>The LSM already contains these writes. The writer would skip this file on restart. A checkpoint may still need it.</>
-        )}
-      </p>
+      {pending && entry.id >= wal.next_wal_sst_id && (
+        <p className="mt-2 text-sm leading-5 text-ink-3">This file is newer than the manifest.</p>
+      )}
 
       <p className="mt-5 border-t border-ink-7 pt-4 text-xs leading-5 text-ink-4">
         SlateDB’s SST reader exposes block indexes and content statistics only for compacted SSTs.
