@@ -5,6 +5,7 @@ import {
 } from '../lib/compactionTimeline'
 import { formatBytes } from '../lib/format'
 import { EstimatedInput, jobOutputs } from './CompactionJobs'
+import { OutputSparkline } from './CompactionProgress'
 import { SegmentedControl } from './SegmentedControl'
 
 const clock = new Intl.DateTimeFormat(undefined, {
@@ -51,6 +52,8 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, highlight
   const position = (ms: number) => Math.max(0, Math.min(100, (ms - start) / (end - start) * 100))
   const phases: Phase[] = ['submitted', 'scheduled', 'running', 'commit']
   if (lanes.some(l => l.bars.some(b => b.row.job.status === 'failed'))) phases.push('failed')
+  const hasOutput = lanes.some(l => l.bars.some(b => b.intervals.some(i =>
+    i.end > Math.max(start, i.start) && i.progress.some(s => s.bytes > 0))))
   const ticks = seconds === 10 ? 5 : 6
   const mobileTicks = seconds === 10 ? [0, 2, 5] : [0, 2, 4, 6]
   const wide = byWorker || lanes.some(l => l.label.length > 5)
@@ -95,6 +98,14 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, highlight
                 <i className={`size-2 rounded-xs sm:size-2.5 ${color[phase]}`} />{labels[phase]}
               </span>
             ))}
+            {hasOutput && (
+              <span className="inline-flex items-center gap-1 sm:gap-1.5" title="Cumulative output bytes reported by the worker, scaled to each run">
+                <svg width="18" height="11" viewBox="0 0 18 11" className="rounded-xs bg-accent" aria-hidden="true">
+                  <path d="M1 9h5V6h6V2h5" stroke="white" strokeWidth="1.5" fill="none" />
+                </svg>
+                Incremental output
+              </span>
+            )}
             <span className="ml-auto hidden sm:inline">{new Date(end).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>
           </div>
           <div className={`relative mt-4 mr-4 pb-7 sm:mr-5 ${wide ? 'ml-20 sm:ml-28' : 'ml-10 sm:ml-14'}`}>
@@ -158,11 +169,17 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, highlight
                           {/* Weight phases by visible duration. Reserve a sliver for subpixel
                               transitions without extending the job or covering the next phase. */}
                           {intervals.map((i, index) => (
-                            <span key={i.version} className={`h-3.5 basis-0 ${index === 0 ? 'rounded-l-sm' : ''} ${index === intervals.length - 1 ? 'rounded-r-sm' : ''} ${color[i.phase]} ${i.live && !paused ? 'motion-safe:animate-pulse' : ''}`}
+                            <span key={i.version} className={`relative h-3.5 basis-0 overflow-hidden ${index === 0 ? 'rounded-l-sm' : ''} ${index === intervals.length - 1 ? 'rounded-r-sm' : ''} ${color[i.phase]} ${i.live && !paused && !i.progress.at(-1)?.count ? 'motion-safe:animate-pulse' : ''}`}
                               style={{
                                 flexGrow: right > left ? i.end - Math.max(i.start, start) : 1,
                                 minWidth: `min(2px, ${50 / intervals.length}%)`,
-                              }} />
+                              }}>
+                              {i.progress.length > 0 && i.end > i.start && (
+                                <span className="absolute inset-px text-white">
+                                  <OutputSparkline samples={i.progress} window={{ start: Math.max(start, i.start), end: i.end }} />
+                                </span>
+                              )}
+                            </span>
                           ))}
                         </button>
                         {hover?.key === key && <JobTooltip bar={bar} button={hover.button} center={(left + right) / 2} />}
@@ -208,6 +225,7 @@ function JobTooltip({ bar, button, center }: { bar: JobBar; button: HTMLButtonEl
   const { job } = row
   const outputs = jobOutputs(job)
   const steps = barSteps(bar)
+  const progress = bar.intervals.filter(i => i.phase === 'running').at(-1)?.progress.at(-1)
   return (
     <div id="compaction-job-tooltip" role="tooltip" ref={ref}
       className="pointer-events-none absolute z-10 w-72 max-w-[110%] rounded-lg bg-ink-1 px-3 py-2 text-[11px] text-white shadow-lg sm:text-xs"
@@ -243,7 +261,11 @@ function JobTooltip({ bar, button, center }: { bar: JobBar; button: HTMLButtonEl
       </div>
       <div className="mt-1.5 space-y-1 border-t border-white/15 pt-1.5 text-ink-7">
         <div className="flex justify-between"><span>Estimated input</span><EstimatedInput row={row} /></div>
-        {outputs.length > 0 && <div className="flex justify-between">
+        {!!progress?.count && <div className="flex justify-between">
+          <span>Incremental output</span>
+          {progress.count} SST{progress.count !== 1 && 's'} · {formatBytes(progress.bytes)}
+        </div>}
+        {outputs.length > 0 && (job.output_ssts.length > 0 || (!progress?.count && bar.intervals.at(-1)?.live)) && <div className="flex justify-between">
           <span>{job.output_ssts.length ? 'Estimated output' : 'Partial output'}</span>
           {formatBytes(outputs.reduce((sum, o) => sum + o.est_bytes, 0))}
         </div>}

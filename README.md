@@ -35,6 +35,9 @@ decode.
 - **Visualizes the LSM**: level sizes, key-range coverage (read amp),
   per-SST drill-down, and a timeline of retained manifests by write time.
   Taller ticks group nearby versions. Use the arrows to step through them.
+- **Tracks incremental output** in the compaction timeline and Jobs table.
+  Open a job and move across the chart or use the arrow keys to inspect
+  each worker snapshot and its subcompactions.
 - **REST API with OpenAPI**: everything the UI shows is JSON; spec and
   interactive reference at `/api/docs`.
 - **Prometheus metrics** at `/metrics`.
@@ -147,6 +150,10 @@ Everything the UI shows comes from a JSON API you can use directly:
   returns up to 20 SSTs and 20 checkpoints. SST suffix matches come first.
   Use `manifest_id` for a historical tree and `segment` to prioritize a
   segment. Full IDs also support object, history and compaction lookups.
+- `GET /api/dbs/{db}/compactions?progress=true` checks running sorted-run
+  merges in the newest snapshot against the live manifest. The optional
+  `publication` field lists worker output files visible in the destination
+  run, including partially visible files. Historical ranges omit this check.
 - `GET /api/dbs/{db}/compactions/{ulid}/input?version=N` estimates the
   on-disk size of a job's input SSTs. Pass the first retained compactions
   version containing the job. Outcrop uses the submission timestamp when
@@ -212,6 +219,12 @@ To explore incremental compaction, seed a fresh local demo store. The
 experimental flag also applies to live traffic. Long sorted-run merges
 can publish output while the job is running. Short merges may finish
 before the first progress update.
+
+On **Compactions**, each sparkline shows cumulative estimated output bytes
+scaled to that run's largest observed output. The timeline uses elapsed
+time. Table and drawer charts use compactions versions. The worker can
+report files before SlateDB publishes them. The drawer highlights files
+referenced by the live manifest in teal when that information is available.
 
 ```sh
 cargo run -- traffic --dir ./demo-data/bulk --dbs 1 --segments 0 --target-size 4GiB \

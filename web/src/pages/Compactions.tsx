@@ -4,18 +4,19 @@ import type { VersionedCompactionsDto } from '../api/types'
 import { CompactionTimeline } from '../components/CompactionTimeline'
 import { JobDrawer, VersionsDrawer } from '../components/CompactionDrawers'
 import { jobOutputs } from '../components/CompactionJobs'
+import { OutputSparkline } from '../components/CompactionProgress'
 import { NavIcon } from '../components/NavIcon'
 import { QueryGate } from '../components/QueryGate'
-import { destination, inputs, jobHistory, latestObservedMs, type JobHistory } from '../lib/compactionTimeline'
+import { destination, inputs, jobHistory, latestObservedMs, runProgress, type JobHistory } from '../lib/compactionTimeline'
 import { formatBytes, formatRelative, formatTime } from '../lib/format'
 
-const grid = 'grid w-full grid-cols-[3.5rem_2.5rem_minmax(0,1fr)_auto_0.75rem] items-center gap-x-1 gap-y-1 px-3 text-left sm:grid-cols-[var(--id-col,4.5rem)_minmax(4rem,0.8fr)_minmax(4rem,0.8fr)_minmax(0,2fr)_minmax(6.5rem,1.2fr)_minmax(5rem,1.45fr)_1rem] sm:gap-x-2 sm:px-5 @min-[54rem]:[--id-col:13rem]'
+const grid = 'grid w-full grid-cols-[3.5rem_2.5rem_minmax(0,1fr)_auto_0.75rem] items-center gap-x-1 gap-y-1 px-3 text-left max-[360px]:px-2 sm:grid-cols-[var(--id-col,4.5rem)_minmax(4rem,0.8fr)_minmax(4rem,0.8fr)_minmax(0,2fr)_minmax(6.5rem,1.2fr)_minmax(7rem,1.45fr)_1rem] sm:gap-x-2 sm:px-5 @min-[54rem]:[--id-col:13rem]'
 const control = 'h-8 cursor-pointer rounded-md border border-ink-7 bg-surface-1 px-2 text-[11px] font-medium hover:bg-surface-0 focus-visible:outline-accent disabled:cursor-default disabled:opacity-40 sm:px-3 sm:text-xs'
 const pageSize = 50
 type Snapshot = { history: JobHistory[]; now: number }
 
 export default function Compactions() {
-  const query = useCompactions(200)
+  const query = useCompactions(200, { progress: true })
   return (
     <div>
       <h1 className="text-3xl">Compactions</h1>
@@ -175,7 +176,9 @@ function JobRow({ row, now, hovered, selected, onHighlight, onOpen }: {
 }) {
   const { job, created } = row
   const l0 = job.sources.some(s => s.kind === 'l0')
-  const files = jobOutputs(job)
+  const files = useMemo(() => jobOutputs(job), [job])
+  const progress = runProgress(row)
+  const showProgress = progress.length > 1 && progress.some(s => s.bytes > 0)
   const iso = created !== undefined ? new Date(created).toISOString() : undefined
   return (
     <button
@@ -200,7 +203,7 @@ function JobRow({ row, now, hovered, selected, onHighlight, onOpen }: {
         {inputs(job)}<span className="text-ink-4">→</span>
         <span className="font-mono font-semibold">{destination(job)}</span>
       </span>
-      <span className={`flex items-center gap-1.5 text-xs capitalize max-sm:col-start-3 max-sm:row-start-2 max-sm:text-[11px] ${job.status === 'failed' ? 'text-rose-700' : row.live ? 'font-medium text-accent-high' : 'text-ink-4'}`}>
+      <span className={`flex items-center gap-1.5 text-xs capitalize max-[375px]:[&>*]:hidden max-sm:col-start-3 max-sm:row-start-2 max-sm:text-[11px] ${job.status === 'failed' ? 'text-rose-700' : row.live ? 'font-medium text-accent-high' : 'text-ink-4'}`}>
         {job.status === 'completed' ? (
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="text-teal-700" aria-hidden="true">
             <path d="M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m5 0 3 3 5-6" />
@@ -208,11 +211,20 @@ function JobRow({ row, now, hovered, selected, onHighlight, onOpen }: {
         ) : job.status === 'compacted' ? <NavIcon name="layers" /> : <i className="mx-1 size-1.5 rounded-full bg-current" />}
         {job.status}
       </span>
-      <span className="flex flex-col items-end justify-end gap-x-2 text-right whitespace-nowrap max-sm:col-start-4 max-sm:row-span-2 max-sm:row-start-1 @min-[54rem]:flex-row @min-[54rem]:items-baseline">
-        {files.length ? <>
-          <span className="order-last text-[11px] text-ink-4 @min-[54rem]:order-none">{files.length} SST{files.length === 1 ? '' : 's'}{!job.output_ssts.length && ' partial'}</span>
-          <span className="font-semibold lg:min-w-16">{formatBytes(files.reduce((n, f) => n + f.est_bytes, 0))}</span>
-        </> : '—'}
+      <span className="flex items-center justify-end gap-x-1 text-right whitespace-nowrap max-sm:col-start-4 sm:gap-x-2 max-sm:row-span-2 max-sm:row-start-1">
+        {showProgress && (
+          <span className="h-5 w-10 min-w-0 text-accent max-[360px]:w-6 sm:w-14">
+            <OutputSparkline samples={progress} />
+          </span>
+        )}
+        {files.length ? (
+          <span className={`flex flex-col items-end gap-x-2 ${showProgress ? 'leading-[14px]' : '@min-[54rem]:flex-row @min-[54rem]:items-baseline'}`}>
+            <span className={`order-last text-[11px] text-ink-4 ${showProgress ? '' : '@min-[54rem]:order-none'}`}>
+              {files.length} SST{files.length === 1 ? '' : 's'}{!job.output_ssts.length && <span className="@max-[54rem]:sr-only"> partial</span>}
+            </span>
+            <span className="font-semibold lg:min-w-16">{formatBytes(files.reduce((n, f) => n + f.est_bytes, 0))}</span>
+          </span>
+        ) : '—'}
       </span>
       <svg width="13" height="13" viewBox="0 0 16 16" stroke="currentColor" strokeWidth="1.6" fill="none" aria-hidden="true" className="text-ink-4 max-sm:col-start-5 max-sm:row-span-2 max-sm:row-start-1">
         <path d="m6 3 5 5-5 5" />

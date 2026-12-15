@@ -282,11 +282,11 @@ export function useCompactorState() {
   })
 }
 
-export function useCompactions(limit = 20) {
+export function useCompactions(limit = 20, { progress = false } = {}) {
   const db = useDbId()
   return useQuery<VersionedCompactionsDto[], ApiRequestError>({
-    queryKey: [db, 'compactions', limit],
-    queryFn: () => fetchJson(`${api(db)}/compactions?limit=${limit}`),
+    queryKey: [db, 'compactions', limit, progress],
+    queryFn: () => fetchJson(`${api(db)}/compactions?limit=${limit}${progress ? '&progress=true' : ''}`),
     meta: { live: true },
   })
 }

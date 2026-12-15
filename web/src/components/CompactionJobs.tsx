@@ -3,22 +3,19 @@ import { useCompactionInput } from '../api/client'
 import { useDbPath } from '../lib/dbroute'
 import type { CompactionDto } from '../api/types'
 import type { JobHistory } from '../lib/compactionTimeline'
+import { jobOutputs } from '../lib/compactions'
 import { keyText } from './KeyDisplay'
 import { StatusBadge } from './StatusBadge'
 import { compactionJobSummary } from '../lib/feed'
 import { formatBytes, formatRelative, formatTime } from '../lib/format'
 import { ulidTimeMs } from '../lib/ulid'
 
+export { jobOutputs }
+
 export function EstimatedInput({ row }: { row: JobHistory }) {
   const { data, isPending } = useCompactionInput(row.job.id, row.steps[0].version)
   if (!data) return <span>{isPending ? '…' : 'Unavailable'}</span>
   return <span title={`Input SSTs in manifest #${data.manifest_id}`}>{formatBytes(data.est_bytes)}</span>
-}
-
-export function jobOutputs(c: CompactionDto) {
-  return c.output_ssts.length
-    ? c.output_ssts
-    : c.subcompactions?.flatMap((s) => s.output_ssts) ?? []
 }
 
 export function outputsText(c: CompactionDto): string {

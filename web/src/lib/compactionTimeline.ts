@@ -1,4 +1,5 @@
 import type { CompactionDto, VersionedCompactionsDto } from '../api/types'
+import { workerOutput } from './compactions.ts'
 import { keyText } from './range.ts'
 import { ulidTimeMs } from './ulid.ts'
 
@@ -13,6 +14,7 @@ export interface JobStep {
   at?: number
   end?: number
   gap: boolean
+  progress: OutputSample[]
 }
 
 export interface JobHistory {
@@ -23,6 +25,36 @@ export interface JobHistory {
   segment: string
   segmentId: string
   steps: JobStep[]
+}
+
+export type OutputSample = ReturnType<typeof workerOutput> & { version: number; at?: number }
+
+export function runProgress(row: JobHistory, version?: number) {
+  const runs = row.steps.filter(s => s.status === 'running')
+  return (runs.find(s => s.version === version) ?? runs.at(-1))?.progress ?? []
+}
+
+// The Gantt uses the visible time slice of a run. Elsewhere, lay out the
+// observations by version so even simultaneous heartbeats remain legible.
+export function outputPath(samples: OutputSample[], window?: { start: number; end: number }) {
+  const peak = samples.reduce((max, s) => Math.max(max, s.bytes), 0)
+  if (!peak) return
+  const start = window?.start ?? samples[0].version
+  const end = window?.end ?? samples[samples.length - 1].version
+  if (end <= start) return
+  let path = ''
+  let previous: number | undefined
+  for (const s of samples) {
+    const at = window ? s.at : s.version
+    if (at === undefined || at > end || s.bytes === previous) continue
+    const y = 100 - 100 * s.bytes / peak
+    // Carry the last value at the left edge into the clipped interval.
+    const x = 100 * Math.max(0, at - start) / (end - start)
+    if (!path || x === 0) path = `M${x} ${y}`
+    else path += `H${x}V${y}`
+    previous = s.bytes
+  }
+  return path ? path + 'H100' : undefined
 }
 
 export function inputs(job: CompactionDto) {
@@ -80,7 +112,12 @@ export function jobHistory(versions: VersionedCompactionsDto[]): JobHistory[] {
       if (last && !gap && row.job.active) last.end = at
       const workerId = job.worker?.worker_id
       if (!last || last.status !== job.status || (row.job.active && (gap || last.workerId !== workerId))) {
-        row.steps.push({ version: v.id, status: job.status, workerId, at, end: at, gap })
+        row.steps.push({ version: v.id, status: job.status, workerId, at, end: at, gap, progress: [] })
+      }
+      // Keep the observations within the running phase, even after SlateDB
+      // replaces the subcompactions with the job's final output.
+      if (job.status === 'running' && !job.is_drain) {
+        row.steps.at(-1)!.progress.push({ version: v.id, at, ...workerOutput(job) })
       }
       row.job = job
       row.version = v.id
@@ -101,6 +138,7 @@ export interface Interval {
   start: number
   end: number
   live: boolean
+  progress: OutputSample[]
 }
 
 export interface JobBar {
@@ -157,7 +195,7 @@ function jobBars(row: JobHistory, groupBy: GroupBy = 'segment') {
     }
     bar.workerId ??= step.workerId
     bar.end = end
-    bar.intervals.push({ version: step.version, workerId: step.workerId, phase, start: step.at, end, live })
+    bar.intervals.push({ version: step.version, workerId: step.workerId, phase, start: step.at, end, live, progress: step.progress })
   }
   return bars
 }
