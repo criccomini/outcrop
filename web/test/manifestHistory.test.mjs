@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  comparePair, historyLayout, historyLimit, manifestHistory, manifestPage, signedChange,
+  comparePair, historyLayout, historyLimit, manifestHistory, manifestPage, metrics, signedChange,
 } from '../src/lib/manifestHistory.ts'
 
 const versions = [5916, 5915, 5914, 5913].map((id, i) => ({
@@ -117,16 +117,39 @@ test('equal write times and missing IDs each have their own selectable version s
   }
 })
 
-test('chart scales show small changes in large sizes and handle empty and flat series', () => {
+test('each metric uses proportional bars from zero, with precise sizes in the tooltip', () => {
+  for (const metric of Object.keys(metrics)) {
+    const { ticks, points } = historyLayout(versions, metric, 1000)
+    assert.deepEqual(ticks[0], { label: '0', fraction: 0 })
+    assert.equal(ticks.at(-1).fraction, 1)
+    const scale = points[0].fraction / versions[0][metric]
+    assert.ok(scale > 0)
+    for (const p of points) {
+      assert.ok(p.fraction <= 1)
+      assert.ok(Math.abs(p.fraction - p.version[metric] * scale) < 1e-12)
+    }
+  }
   const sizes = historyLayout(versions.slice(0, 2), 'est_total_bytes', 340)
   assert.equal(sizes.unit, 'MiB')
   assert.notEqual(sizes.points[0].value, sizes.points[1].value)
-  assert.ok(sizes.points[1].fraction - sizes.points[0].fraction > 0.4)
+})
+
+test('a compaction that empties L0 keeps a selectable slot on a full phone chart', () => {
+  const data = Array.from({ length: historyLimit }, (_, i) => ({ id: 100 - i, l0_count: i === 24 ? 0 : 28 }))
+  const { points, nearest, slot, ticks } = historyLayout(data, 'l0_count', 260)
+  assert.equal(points[24].fraction, 0)
+  assert.equal(points[24].value, '0')
+  assert.equal(nearest(points[24].x + slot * 0.49).version, data[24])
+  assert.equal(nearest(points[24].x - slot * 0.49).version, data[24])
+  assert.deepEqual(ticks.map(t => t.label), ['0', '8', '16', '24', '32'])
+})
+
+test('empty, zero and flat series have finite scales and distinct tick labels', () => {
   for (const n of [0, 1, 12, 1023, 1024, 2 ** 41]) {
     const chart = historyLayout([{ est_total_bytes: n }], 'est_total_bytes', 320)
     assert.ok(chart.points[0].fraction >= 0 && chart.points[0].fraction <= 1)
     assert.equal(new Set(chart.ticks.map(t => t.label)).size, chart.ticks.length)
-    assert.ok(chart.ticks.length >= 2 && chart.ticks.length <= 7)
+    assert.ok(chart.ticks.length >= 2 && chart.ticks.length <= 5)
   }
   assert.equal(historyLayout([], 'sst_count', 320).nearest(0), undefined)
 })

@@ -132,19 +132,16 @@ export function historyLayout(versions: ManifestSummaryDto[], metric: Metric, wi
   const unit = bytes ? Math.min(5, Math.floor(Math.log2(Math.max(1, max)) / 10)) : 0
   const divisor = 1024 ** unit
   const high = max / divisor
-  const low = Math.min(...raw, max) / divisor
-  // Use rounded ticks on the observed range. Allow fractional byte *units*,
-  // while counts always have integral ticks and a flat series still has a scale.
-  const desired = Math.max(1 / divisor, (high - low || high * 0.1) / 4)
-  const base = 10 ** Math.floor(Math.log10(desired))
-  const step = base * [1, 2, 5, 10].find(n => n * base >= desired)!
-  const start = Math.max(0, Math.floor(low / step) - Number(low === high))
-  const end = Math.max(start + 2, Math.ceil(high / step))
-  const span = end - start
-  const precision = Math.max(0, -Math.floor(Math.log10(step)))
+  // Bar heights share a zero baseline. Round the step up for at most four
+  // intervals, with whole numbers for counts and fractional ticks for sizes.
+  const desired = Math.max(1 / divisor, high / 4)
+  const magnitude = Math.floor(Math.log10(desired))
+  const base = 10 ** magnitude
+  const step = base * [1, 2, 3, 4, 5, 8, 10].find(n => n * base >= desired)!
+  const span = Math.max(1, Math.ceil(high / step))
   const format = (value: number, digits: number) => value.toLocaleString(undefined, { maximumFractionDigits: digits })
   const ticks = Array.from({ length: span + 1 }, (_, i) => ({
-    label: format((start + i) * step, precision), fraction: i / span,
+    label: format(i * step, Math.max(0, -magnitude)), fraction: i / span,
   }))
   const left = Math.max(bytes ? 35 : 24, ...ticks.map(t => t.label.length * 7 + 9))
   const right = Math.max(left + 1, width - 8)
@@ -152,8 +149,8 @@ export function historyLayout(versions: ManifestSummaryDto[], metric: Metric, wi
   const points = versions.map((version, i) => ({
     version,
     x: right - (i + 0.5) * slot,
-    fraction: (raw[i] / divisor / step - start) / span,
-    value: format(raw[i] / divisor, bytes && unit ? Math.max(3, precision + 1) : 0),
+    fraction: raw[i] / divisor / (step * span),
+    value: format(raw[i] / divisor, bytes && unit ? 3 : 0),
   }))
   const spacing = Math.max(82, ...versions.map(m => String(m.id).length * 7 + 25))
   const intervals = Math.min(7, versions.length - 1, Math.max(1, Math.floor((right - left) / spacing)))

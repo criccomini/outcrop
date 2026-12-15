@@ -1,23 +1,23 @@
-import { useId, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import { ESCAPE_SOFT, useEscape } from '../lib/escape'
 import { historyLayout, metrics, type ChangeKind, type HistoryRow, type Metric } from '../lib/manifestHistory'
 import { ChartTooltip } from './ChartTooltip'
 
 export const changes = {
   flush: {
-    label: 'Flush', plural: 'Flushes', color: 'text-teal-700',
+    label: 'Flush', plural: 'Flushes', color: 'text-teal-700', barOpacity: 0.75,
     icon: 'M12 3v12m-5-5 5 5 5-5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3',
   },
   compaction: {
-    label: 'Compaction', plural: 'Compactions', color: 'text-accent',
+    label: 'Compaction', plural: 'Compactions', color: 'text-accent', barOpacity: 0.95,
     icon: 'M4 4h3c5 0 4 8 9 8h4m-4-4 4 4-4 4M4 20h3c3 0 4-3 5-5',
   },
   checkpoint: {
-    label: 'Checkpoint', plural: 'Checkpoints', color: 'text-violet-600',
+    label: 'Checkpoint', plural: 'Checkpoints', color: 'text-violet-600', barOpacity: 0.6,
     icon: 'M6 5a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2v16l-6-4-6 4Z',
   },
   other: {
-    label: 'Other', plural: 'Other', color: 'text-ink-4',
+    label: 'Other', plural: 'Other', color: 'text-ink-4', barOpacity: 0.65,
     icon: 'M5 6h14M5 12h14M5 18h9',
   },
 }
@@ -26,8 +26,8 @@ const clock = new Intl.DateTimeFormat(undefined, {
   hour: 'numeric', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3,
 })
 const height = 194
-const bottom = 140
-const y = (fraction: number) => bottom - fraction * 116
+const bottom = 158
+const y = (fraction: number) => bottom - fraction * 132
 
 export function ManifestHistoryChart({
   rows, metric, from, to, filter, focus, onFocus, onSelect,
@@ -42,7 +42,6 @@ export function ManifestHistoryChart({
   onSelect: (row: HistoryRow) => void
 }) {
   const plot = useRef<HTMLDivElement>(null)
-  const gradient = useId()
   const [width, setWidth] = useState(1)
   useLayoutEffect(() => {
     const node = plot.current!
@@ -56,8 +55,6 @@ export function ManifestHistoryChart({
     () => historyLayout(rows.map(r => r.version), metric, width), [rows, metric, width],
   )
   const first = points.at(-1)!
-  const path = `M${left} ${y(first.fraction)}` + points.slice().reverse()
-    .map(p => `H${p.x - slot / 2}V${y(p.fraction)}`).join('') + `H${right}`
   const start = points.find(p => p.version.id === from)
   const end = points.find(p => p.version.id === to)
   // The extra baseline for the oldest visible row sits just off the left edge.
@@ -65,7 +62,7 @@ export function ManifestHistoryChart({
   const index = points.findIndex(p => p.version.id === focus)
   const hit = points[index]
   const cursor = hit ?? end ?? points[0]
-  const mark = Math.min(9, slot * 0.66)
+  const barWidth = Math.min(10, slot * 0.64)
   const value = (p: typeof cursor) => `${p.value} ${unit || metrics[metric]}`
   const atPointer = (e: PointerEvent<HTMLDivElement>) =>
     nearest(e.clientX - e.currentTarget.getBoundingClientRect().left)
@@ -124,12 +121,6 @@ export function ManifestHistoryChart({
       onPointerCancel={dismiss}
     >
       <svg className="pointer-events-none size-full overflow-visible fill-ink-4 text-[11px]" aria-hidden="true">
-        <defs>
-          <linearGradient id={gradient} x1="0" x2="0" y1="0" y2="1">
-            <stop stopColor="var(--color-ink-5)" stopOpacity=".22" />
-            <stop offset="1" stopColor="var(--color-ink-5)" stopOpacity=".035" />
-          </linearGradient>
-        </defs>
         {unit && <text x={left - 7} y="11" textAnchor="end">{unit}</text>}
         {ticks.map(t => (
           <g key={t.label} transform={`translate(0 ${y(t.fraction)})`}>
@@ -140,41 +131,39 @@ export function ManifestHistoryChart({
         {end && end.x - rangeLeft > slot * 1.6 && (
           <rect x={rangeLeft} width={end.x - rangeLeft + slot / 2} y={y(1)} height={bottom - y(1)} className="fill-accent/7" />
         )}
-        <path d={`${path}V${bottom}H${left}Z`} fill={`url(#${gradient})`} />
-        <path d={path} className="fill-none stroke-ink-4" strokeWidth="2" strokeLinejoin="round" />
-        {points.map(({ x, version, fraction }, i) => (
-          <g key={version.id}>
-            {(version.id === from || version.id === to) && (
-              <>
-                <line x1={x} x2={x} y1={y(fraction)} y2={bottom} strokeDasharray="3 3" className="stroke-accent/70" />
+        {points.map(({ x, version, fraction }, i) => {
+          const { kind } = rows[i]
+          const active = i === index
+          // A compaction can empty L0. Keep its color visible right on the baseline.
+          const top = fraction === 0 ? bottom - 1.5 : y(fraction)
+          return (
+            <g key={version.id}>
+              <rect
+                x={x - barWidth / 2} y={top} width={barWidth}
+                height={fraction === 0 ? 3 : bottom - top} rx={Math.min(barWidth / 2, 3)}
+                className={active ? 'fill-ink-1' : `fill-current ${changes[kind].color}`}
+                opacity={active ? 1 : filter && filter !== kind ? 0.13 : changes[kind].barOpacity}
+              />
+              {(version.id === from || version.id === to) && (
                 <circle
-                  cx={x} cy={y(fraction)} r={Math.min(slot * 0.37, 3.8)} strokeWidth="1.75"
-                  className={`stroke-accent-high ${version.id === from ? 'fill-surface-1' : 'fill-accent'}`}
+                  cx={x} cy={top - 6} r={Math.min(barWidth / 2, 3)} strokeWidth="1.25"
+                  className={`stroke-ink-1 ${version.id === from ? 'fill-surface-1' : 'fill-ink-1'}`}
                 />
-              </>
-            )}
-            <rect
-              x={x - mark / 2} y={bottom + 10} width={mark} height="6" rx={Math.min(1.5, mark / 3)}
-              className={`fill-current ${changes[rows[i].kind].color}`}
-              opacity={filter && filter !== rows[i].kind ? 0.13 : 0.8}
-            />
+              )}
+            </g>
+          )
+        })}
+        {labels.map(p => (
+          <g key={p.version.id} transform={`translate(0 ${bottom})`}>
+            <line x1={p.x} x2={p.x} y1="1" y2="5" className="stroke-ink-6" />
+            <text
+              x={p === first ? left : p === points[0] ? right : p.x}
+              textAnchor={p === first ? 'start' : p === points[0] ? 'end' : 'middle'}
+              y="21"
+              className={p === end ? 'fill-accent-high font-semibold' : ''}
+            >#{p.version.id}</text>
           </g>
         ))}
-        {labels.map(p => (
-          <text
-            key={p.version.id}
-            x={p === first ? left : p === points[0] ? right : p.x}
-            textAnchor={p === first ? 'start' : p === points[0] ? 'end' : 'middle'}
-            y={bottom + 37}
-            className={p === end ? 'fill-accent-high font-semibold' : ''}
-          >#{p.version.id}</text>
-        ))}
-        {hit && (
-          <>
-            <line x1={hit.x} x2={hit.x} y1={y(hit.fraction)} y2={bottom + 18} className="stroke-ink-1/60" />
-            <circle cx={hit.x} cy={y(hit.fraction)} r="4.5" className="fill-ink-1 stroke-surface-1" strokeWidth="1.5" />
-          </>
-        )}
       </svg>
       {hit && (
         <ChartTooltip
