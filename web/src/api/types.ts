@@ -624,10 +624,25 @@ export interface components {
         WalDto: {
             /** @description Newest first, truncated to the requested limit. */
             entries: components["schemas"]["WalSstDto"][];
+            /** Format: date-time */
+            last_write_at?: string;
+            /** Format: int64 */
+            manifest_id: number;
             /** Format: int64 */
             next_wal_sst_id: number;
+            /** Format: date-time */
+            observed_at: string;
+            /** Format: date-time */
+            oldest_replay_at?: string;
             /** Format: int64 */
             replay_after_wal_id: number;
+            /** Format: int64 */
+            replay_bytes: number;
+            /**
+             * @description All listed files above the replay boundary, including newer writes
+             *     beyond the manifest's last known WAL ID.
+             */
+            replay_count: number;
             /**
              * Format: int64
              * @description Across all WAL SSTs, not just the returned page.
@@ -635,6 +650,8 @@ export interface components {
             total_bytes: number;
             total_count: number;
             wal_object_store_uri?: string;
+            /** @description Retained WAL files written in each interval, across the full listing. */
+            write_stats: components["schemas"]["WalWriteStatsDto"][];
         };
         WalSstDto: {
             /** Format: int64 */
@@ -643,6 +660,16 @@ export interface components {
             last_modified: string;
             /** Format: int64 */
             size_bytes: number;
+        };
+        WalWriteStatsDto: {
+            /** Format: int64 */
+            bytes: number;
+            count: number;
+            /**
+             * Format: int32
+             * @description Trailing interval ending at the time the WAL was listed.
+             */
+            seconds: number;
         };
         WarningDto: {
             code: string;
@@ -716,6 +743,7 @@ export type TreeDto = components['schemas']['TreeDto'];
 export type VersionedCompactionsDto = components['schemas']['VersionedCompactionsDto'];
 export type WalDto = components['schemas']['WalDto'];
 export type WalSstDto = components['schemas']['WalSstDto'];
+export type WalWriteStatsDto = components['schemas']['WalWriteStatsDto'];
 export type WarningDto = components['schemas']['WarningDto'];
 export type $defs = Record<string, never>;
 export type operations = Record<string, never>;

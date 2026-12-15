@@ -496,6 +496,13 @@ impl AppState {
     }
 
     pub async fn wal_entries(&self) -> Result<Arc<Vec<ObjectEntry<u64>>>, ApiError> {
+        Ok(self.wal_snapshot().await?.1)
+    }
+
+    /// Use the listing time, including on a cache hit, for WAL write rates.
+    pub async fn wal_snapshot(
+        &self,
+    ) -> Result<(DateTime<Utc>, Arc<Vec<ObjectEntry<u64>>>), ApiError> {
         let listing = self
             .wal_listing
             .get_matching(
@@ -512,7 +519,7 @@ impl AppState {
                 },
             )
             .await?;
-        Ok(listing.entries.clone())
+        Ok((listing.observed_at, listing.entries.clone()))
     }
 
     fn replace_compacted(

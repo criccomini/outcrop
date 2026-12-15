@@ -478,9 +478,31 @@ impl From<&ObjectEntry<u64>> for WalSstDto {
 }
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
+pub struct WalWriteStatsDto {
+    /// Trailing interval ending at the time the WAL was listed.
+    pub seconds: u32,
+    pub count: usize,
+    pub bytes: u64,
+}
+
+#[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct WalDto {
+    pub manifest_id: u64,
     pub next_wal_sst_id: u64,
     pub replay_after_wal_id: u64,
+    /// All listed files above the replay boundary, including newer writes
+    /// beyond the manifest's last known WAL ID.
+    pub replay_count: usize,
+    pub replay_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub oldest_replay_at: Option<DateTime<Utc>>,
+    pub observed_at: DateTime<Utc>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub last_write_at: Option<DateTime<Utc>>,
+    /// Retained WAL files written in each interval, across the full listing.
+    pub write_stats: Vec<WalWriteStatsDto>,
     /// Across all WAL SSTs, not just the returned page.
     pub total_bytes: u64,
     pub total_count: usize,

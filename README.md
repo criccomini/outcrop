@@ -147,6 +147,12 @@ Everything the UI shows comes from a JSON API you can use directly:
   returns up to 20 SSTs and 20 checkpoints. SST suffix matches come first.
   Use `manifest_id` for a historical tree and `segment` to prioritize a
   segment. Full IDs also support object, history and compaction lookups.
+- `GET /api/dbs/{db}/wal` returns up to `limit` files (default 200, maximum
+  2,000), newest ID first. Replay totals include every listed file above
+  `replay_after_wal_id`, including writes newer than the manifest. Write
+  rates use retained files in the 30, 60 and 180 seconds ending at the
+  cached listing's `observed_at`. Both calculations cover the full main
+  store listing. A separate WAL store isn't inspected.
 - `GET /api/openapi.json`: OpenAPI 3.1 document covering every endpoint
   and schema. Run `outcrop openapi` to print the same JSON offline.
 - `GET /api/docs`: interactive API reference rendering that spec (the
