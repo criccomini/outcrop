@@ -1,15 +1,16 @@
 import { useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useActivity, useManifests } from '../api/client'
-import type { ManifestSummaryDto } from '../api/types'
-import { ManifestChanges, ManifestComparison } from '../components/ManifestChanges'
+import { useActivity, useManifestIds, useManifests } from '../api/client'
+import type { ManifestIdDto, ManifestSummaryDto } from '../api/types'
+import { ManifestChanges, ManifestPager } from '../components/ManifestChanges'
+import { ManifestDrawer } from '../components/ManifestDrawer'
 import { ManifestHistoryChart } from '../components/ManifestHistoryChart'
 import { QueryGate } from '../components/QueryGate'
 import { SegmentedControl } from '../components/SegmentedControl'
 import { useDbPath } from '../lib/dbroute'
-import { ESCAPE_SOFT, useEscape } from '../lib/escape'
 import {
-  comparePair, historyLimit, manifestHistory, metrics, signedChange, type ChangeKind, type Metric,
+  comparePair, historyLimit, manifestHistory, manifestPage, metrics, signedChange,
+  type ChangeKind, type HistoryRow, type Metric,
 } from '../lib/manifestHistory'
 
 const card = 'rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm'
@@ -19,151 +20,146 @@ const rangeFormat = new Intl.DateTimeFormat(undefined, {
 const metricKeys = Object.keys(metrics) as Metric[]
 
 export default function Manifests() {
-  // One extra summary supplies the baseline for the oldest visible change.
-  const query = useManifests(historyLimit + 1)
-  const activity = useActivity(historyLimit)
-  const dbPath = useDbPath()
+  const [end, setEnd] = useState<number>()
+  const [metric, setMetric] = useState<Metric>('l0_count')
+  const [filter, setFilter] = useState<ChangeKind>()
+  const heading = useRef<HTMLHeadingElement>(null)
+  const query = useManifests(historyLimit + 1, end)
+  const activity = useActivity(historyLimit, end)
+  const ids = useManifestIds()
+
+  function changePage(id?: number) {
+    setEnd(id)
+    heading.current?.focus({ preventScroll: true })
+    heading.current?.scrollIntoView({ block: 'start' })
+  }
+
   return (
     <div>
-      <h1 className="text-3xl">Manifests</h1>
+      <h1 ref={heading} tabIndex={-1} className="scroll-mt-20 text-3xl outline-none">Manifests</h1>
       <div className="mt-5 space-y-4 tabular-nums">
         <QueryGate query={query}>
-          {versions => {
-            if (!versions.length) {
-              return <section className={`${card} p-4 text-sm text-ink-4`}>No manifests are available.</section>
-            }
-            if (versions.length === 1) {
-              const { id } = versions[0]
-              return (
-                <section className={`${card} p-4 text-sm`}>
-                  <Link className="font-semibold text-accent-high hover:underline" to={dbPath(`/manifests/${id}`)}>Manifest #{id}</Link>
-                  <p className="mt-1 text-ink-4">Only one version is available.</p>
-                </section>
-              )
-            }
-            return <ManifestHistory latest={versions} activity={activity} />
-          }}
+          {versions => versions.length ? (
+            <ManifestHistory
+              key={end ?? 'latest'} latest={versions} activity={activity}
+              metric={metric} onMetric={setMetric} filter={filter} onFilter={setFilter}
+              ids={ids.data ?? []} end={end} onPage={changePage}
+            />
+          ) : (
+            <section className={`${card} p-4 text-sm text-ink-4`}>
+              No manifests are available{end === undefined ? '.' : ' on this page.'}
+              {end !== undefined && <button className="ml-2 cursor-pointer text-accent-high hover:underline" onClick={() => changePage()}>Show latest</button>}
+            </section>
+          )}
         </QueryGate>
       </div>
     </div>
   )
 }
 
-function ManifestHistory({ latest, activity }: {
+function ManifestHistory({ latest, activity, metric, onMetric, filter, onFilter, ids, end, onPage }: {
   latest: ManifestSummaryDto[]
   activity: ReturnType<typeof useActivity>
+  metric: Metric
+  onMetric: (metric: Metric) => void
+  filter?: ChangeKind
+  onFilter: (kind?: ChangeKind) => void
+  ids: ManifestIdDto[]
+  end?: number
+  onPage: (end?: number) => void
 }) {
+  const dbPath = useDbPath()
   const live = useMemo(() => ({
     versions: latest,
     rows: manifestHistory(latest, activity.data ?? []),
   }), [latest, activity.data])
 
-  // An explicit selection keeps its entire window while live polling continues.
-  // Neither an open diff nor either endpoint should slide to a different ID.
-  const [selection, setSelection] = useState<{
+  // Keep an explicitly chosen pair or an open drawer stable across polls.
+  // The suggested comparison does not select a row.
+  const [pair, setPair] = useState<{
     history: typeof live
     from: ManifestSummaryDto
     to: ManifestSummaryDto
   }>()
-  const [metric, setMetric] = useState<Metric>('l0_count')
-  const [filter, setFilter] = useState<ChangeKind>()
+  const [drawer, setDrawer] = useState<{ history: typeof live; row: HistoryRow }>()
   const [focus, setFocus] = useState<number>()
-  const [diff, setDiff] = useState(false)
-  const view = useRef<HTMLButtonElement>(null)
-  const history = selection?.history ?? live
+  const history = drawer?.history ?? pair?.history ?? live
   const { rows, versions } = history
-  const from = selection?.from ?? versions[1]
-  const to = selection?.to ?? versions[0]
+  const from = pair?.from ?? versions[1]
+  const to = pair?.to ?? versions[0]
   const times = rows.flatMap(r => r.version.last_modified ? [Date.parse(r.version.last_modified)] : [])
 
-  function choose(a: ManifestSummaryDto, b: ManifestSummaryDto, open = diff) {
-    setSelection({ history, from: a, to: b })
-    if (filter && rows.find(r => r.version.id === b.id)?.kind !== filter) setFilter(undefined)
-    setDiff(open)
+  function open(row: HistoryRow) {
+    setFocus(undefined)
+    setDrawer(drawer?.row.version.id === row.version.id ? undefined : { history, row })
   }
-
-  function selectVersion(id: number, open = diff) {
-    const i = versions.findIndex(m => m.id === id)
-    // The very first retained version may have no predecessor.
-    const index = Math.min(i, versions.length - 2)
-    choose(versions[index + 1], versions[index], open)
-  }
-
-  function close() {
-    setDiff(false)
-    view.current?.focus({ preventScroll: true })
-  }
-  useEscape(diff, close, ESCAPE_SOFT)
 
   return (
     <>
-      <section className={card} aria-label="Manifest history">
-        <div className="px-3.5 pt-3.5 sm:px-5 sm:pt-4">
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">Manifest history</h2>
-                {selection && (
-                  <button
-                    className="cursor-pointer rounded-full bg-accent-low px-2 py-0.5 text-[11px] font-semibold text-accent-high hover:underline"
-                    onClick={() => { setSelection(undefined); setFocus(undefined); setDiff(false) }}
-                  >Go live</button>
+      {from && (
+        <section className={card} aria-label="Manifest history">
+          <div className="px-3.5 pt-3.5 sm:px-5 sm:pt-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">Manifest history</h2>
+                  {pair && (
+                    <button
+                      className="cursor-pointer rounded-full bg-accent-low px-2 py-0.5 text-[11px] font-semibold text-accent-high hover:underline"
+                      onClick={() => { setPair(undefined); setFocus(undefined); setDrawer(undefined) }}
+                    >Reset</button>
+                  )}
+                </div>
+                {times.length > 0 && (
+                  <p className="mt-1 text-[11px] text-ink-4 sm:text-xs">
+                    {rangeFormat.formatRange(Math.min(...times), Math.max(...times))}
+                  </p>
                 )}
               </div>
-              {times.length > 0 && (
-                <p className="mt-1 text-[11px] text-ink-4 sm:text-xs">
-                  {rangeFormat.formatRange(Math.min(...times), Math.max(...times))}
-                </p>
-              )}
+              <div className="max-sm:w-full max-sm:[&_button]:min-w-0 max-sm:[&_button]:grow max-sm:[&_button]:px-1 max-sm:[&_button]:text-[11px] max-[360px]:[&_button]:text-[10px]">
+                <SegmentedControl
+                  label="Chart metric"
+                  options={metricKeys}
+                  value={metric}
+                  format={key => metrics[key]}
+                  onChange={onMetric}
+                />
+              </div>
             </div>
-            <div className="max-sm:w-full max-sm:[&_button]:min-w-0 max-sm:[&_button]:grow max-sm:[&_button]:px-1 max-sm:[&_button]:text-[11px] max-[360px]:[&_button]:text-[10px]">
-              <SegmentedControl
-                label="Chart metric"
-                options={metricKeys}
-                value={metric}
-                format={key => metrics[key]}
-                onChange={setMetric}
-              />
+            <ManifestHistoryChart
+              rows={rows} metric={metric} from={pair?.from.id} to={pair?.to.id} filter={filter}
+              focus={focus} onFocus={setFocus} onSelect={open}
+            />
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-b-lg border-t border-ink-7 bg-surface-0/70 px-3 py-2.5 sm:px-5 sm:py-3">
+            <ComparisonPicker versions={versions} from={from} to={to} onChange={(a, b) => setPair({ history, from: a, to: b })} />
+            <div className="flex items-center gap-5">
+              <div className="hidden text-xs text-ink-4 md:block">
+                {metricKeys.filter(k => to[k] !== from[k]).slice(0, 2).map(k => (
+                  <span key={k} className="not-first:before:mx-2 not-first:before:content-['·']">
+                    <b className="font-semibold text-ink-2">{signedChange(to[k] - from[k], k === 'est_total_bytes')}</b>
+                    {k !== 'est_total_bytes' && ` ${k === 'l0_count' ? 'L0' : metrics[k]}`}
+                  </span>
+                ))}
+              </div>
+              <Link
+                to={dbPath(`/manifests/diff?a=${from.id}&b=${to.id}`)}
+                className="inline-flex h-8 items-center gap-1.5 rounded-md bg-accent-high px-2.5 text-xs font-semibold text-white hover:bg-accent max-[380px]:px-2 max-[380px]:text-[11px] sm:px-3"
+              >
+                View diff <Arrow />
+              </Link>
             </div>
           </div>
-          <ManifestHistoryChart
-            rows={rows} metric={metric} from={from.id} to={to.id} filter={filter}
-            focus={focus} onFocus={setFocus} onSelect={selectVersion}
-          />
-        </div>
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-b-lg border-t border-ink-7 bg-surface-0/70 px-3 py-2.5 sm:px-5 sm:py-3">
-          <ComparisonPicker versions={versions} from={from} to={to} onChange={choose} />
-          <div className="flex items-center gap-5">
-            <div className="hidden text-xs text-ink-4 md:block">
-              {metricKeys.filter(k => to[k] !== from[k]).slice(0, 2).map(k => (
-                <span key={k} className="not-first:before:mx-2 not-first:before:content-['·']">
-                  <b className="font-semibold text-ink-2">{signedChange(to[k] - from[k], k === 'est_total_bytes')}</b>
-                  {k !== 'est_total_bytes' && ` ${k === 'l0_count' ? 'L0' : metrics[k]}`}
-                </span>
-              ))}
-            </div>
-            <button
-              ref={view}
-              onClick={() => diff ? close() : choose(from, to, true)}
-              aria-expanded={diff}
-              className="inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-md bg-accent-high px-2.5 text-xs font-semibold text-white hover:bg-accent max-[380px]:px-2 max-[380px]:text-[11px] sm:px-3"
-            >
-              {diff ? <span className="max-[380px]:capitalize"><span className="max-[380px]:hidden">Show </span>history</span> : <>View diff <Arrow /></>}
-            </button>
-          </div>
-        </div>
+        </section>
+      )}
+      <section className={card} aria-label="Version changes">
+        <ManifestChanges
+          rows={rows} selected={drawer?.row.version.id} filter={filter} onFilter={onFilter}
+          focus={focus} onFocus={setFocus} onOpen={open} activityError={activity.isError}
+        />
+        <ManifestPager {...manifestPage(versions, ids, end)} latest={end === undefined} onPage={onPage} />
       </section>
-      <section className={card} aria-label={diff ? 'Manifest comparison' : 'Version changes'}>
-        {diff ? (
-          <ManifestComparison rows={rows} from={from} to={to} onClose={close} />
-        ) : (
-          <ManifestChanges
-            rows={rows} selected={selection?.to.id} filter={filter} onFilter={setFilter}
-            focus={focus} onFocus={setFocus} onOpen={id => { setFocus(undefined); selectVersion(id, true) }}
-            activityError={activity.isError}
-          />
-        )}
-      </section>
+      {drawer && <ManifestDrawer key={drawer.row.version.id} row={drawer.row} onClose={() => setDrawer(undefined)} />}
     </>
   )
 }

@@ -165,20 +165,20 @@ export function useManifestIds() {
   })
 }
 
-export function useActivity(limit = 20) {
+export function useActivity(limit = 20, end?: number) {
   const db = useDbId()
   return useQuery<ActivityDto[], ApiRequestError>({
-    queryKey: [db, 'activity', limit],
-    queryFn: () => fetchJson(`${api(db)}/activity?limit=${limit}`),
+    queryKey: [db, 'activity', limit, end],
+    queryFn: () => fetchJson(`${api(db)}/activity?limit=${limit}${end === undefined ? '' : `&end=${end}`}`),
     meta: { live: true },
   })
 }
 
-export function useManifests(limit = 50) {
+export function useManifests(limit = 50, end?: number) {
   const db = useDbId()
   return useQuery<ManifestSummaryDto[], ApiRequestError>({
-    queryKey: [db, 'manifests', limit],
-    queryFn: () => fetchJson(`${api(db)}/manifests?limit=${limit}`),
+    queryKey: [db, 'manifests', limit, end],
+    queryFn: () => fetchJson(`${api(db)}/manifests?limit=${limit}${end === undefined ? '' : `&end=${end}`}`),
     meta: { live: true },
   })
 }

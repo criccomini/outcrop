@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  comparePair, historyLayout, historyLimit, manifestHistory, signedChange,
+  comparePair, historyLayout, historyLimit, manifestHistory, manifestPage, signedChange,
 } from '../src/lib/manifestHistory.ts'
 
 const versions = [5916, 5915, 5914, 5913].map((id, i) => ({
@@ -75,6 +75,31 @@ test('crossing comparison endpoints follows the next retained ID', () => {
   assert.deepEqual(comparePair(vs, 5, 15, 'from'), { from: vs[2], to: vs[0] })
   assert.deepEqual(comparePair(vs, 10, 10, 'from'), { from: vs[1], to: vs[0] })
   assert.deepEqual(comparePair(vs, 10, 5, 'to'), { from: vs[3], to: vs[2] })
+})
+
+test('pages of 50 follow retained IDs without skipping the baseline or showing it twice', () => {
+  const ids = Array.from({ length: 101 }, (_, i) => ({ id: 5 * i + 1 }))
+  const desc = [...ids].reverse()
+  const first = desc.slice(0, 51)
+  const second = desc.slice(50, 101)
+  const last = desc.slice(100)
+  assert.deepEqual(manifestPage(first, ids), { range: '1–50 of 101', newer: undefined, older: 251 })
+  assert.deepEqual(manifestPage(second, ids, 251), { range: '51–100 of 101', newer: undefined, older: 1 })
+  assert.deepEqual(manifestPage(last, ids, 1), { range: '101–101 of 101', newer: 251, older: undefined })
+  const all = [first, second, last].flatMap(page => manifestHistory(page, []).map(row => row.version))
+  assert.deepEqual(all, desc)
+  assert.equal(manifestHistory(first, []).at(-1).previous, second[0])
+  assert.equal(manifestHistory(last, [])[0].previous, undefined)
+})
+
+test('older pages stay anchored through writes and missing or pruned listing entries', () => {
+  const ids = Array.from({ length: 120 }, (_, i) => ({ id: i + 1 }))
+  const page = [...ids].reverse().slice(50, 101)
+  const anchor = page[0].id
+  const newer = ids.concat({ id: 121 }, { id: 122 })
+  assert.deepEqual(manifestPage(page, newer, anchor), { range: '53–102 of 122', newer: 120, older: 20 })
+  assert.deepEqual(manifestPage(page, [], anchor), { range: '50', newer: undefined, older: 20 })
+  assert.equal(manifestPage(page.slice(1), ids.filter(v => v.id !== anchor), anchor).range, '51–100 of 119')
 })
 
 test('equal write times and missing IDs each have their own selectable version slot', () => {

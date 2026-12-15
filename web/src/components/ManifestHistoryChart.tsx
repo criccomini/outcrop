@@ -34,12 +34,12 @@ export function ManifestHistoryChart({
 }: {
   rows: HistoryRow[]
   metric: Metric
-  from: number
-  to: number
+  from?: number
+  to?: number
   filter?: ChangeKind
   focus?: number
   onFocus: (id?: number) => void
-  onSelect: (id: number) => void
+  onSelect: (row: HistoryRow) => void
 }) {
   const plot = useRef<HTMLDivElement>(null)
   const gradient = useId()
@@ -59,17 +59,17 @@ export function ManifestHistoryChart({
   const path = `M${left} ${y(first.fraction)}` + points.slice().reverse()
     .map(p => `H${p.x - slot / 2}V${y(p.fraction)}`).join('') + `H${right}`
   const start = points.find(p => p.version.id === from)
-  const end = points.find(p => p.version.id === to)!
+  const end = points.find(p => p.version.id === to)
   // The extra baseline for the oldest visible row sits just off the left edge.
   const rangeLeft = start ? start.x - slot / 2 : left
   const index = points.findIndex(p => p.version.id === focus)
   const hit = points[index]
-  const cursor = hit ?? end
+  const cursor = hit ?? end ?? points[0]
   const mark = Math.min(9, slot * 0.66)
   const value = (p: typeof cursor) => `${p.value} ${unit || metrics[metric]}`
   const atPointer = (e: PointerEvent<HTMLDivElement>) =>
-    nearest(e.clientX - e.currentTarget.getBoundingClientRect().left).version.id
-  // A live poll between press and release must not change the version pair.
+    nearest(e.clientX - e.currentTarget.getBoundingClientRect().left)
+  // A live poll between press and release must not change the opened manifest.
   const pressed = useRef<() => void>()
   function dismiss() {
     pressed.current = undefined
@@ -83,38 +83,42 @@ export function ManifestHistoryChart({
       className="relative mt-3 h-[194px] cursor-crosshair touch-pan-y rounded select-none focus-visible:outline-2 focus-visible:outline-accent"
       role="slider"
       tabIndex={0}
-      aria-label="Manifest version"
+      aria-label="Manifest version. Use arrow keys to inspect and Enter to open details."
       aria-valuemin={first.version.id}
       aria-valuemax={points[0].version.id}
       aria-valuenow={cursor.version.id}
       aria-valuetext={`Manifest #${cursor.version.id}, ${value(cursor)}, ${rows[points.indexOf(cursor)].title}`}
-      onFocus={e => { if (e.currentTarget.matches(':focus-visible')) onFocus(to) }}
+      onFocus={e => { if (e.currentTarget.matches(':focus-visible')) onFocus(cursor.version.id) }}
       onBlur={dismiss}
       onKeyDown={e => {
         const i = points.indexOf(cursor)
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault()
+          onSelect(rows[i])
+          return
+        }
         const keys: Record<string, number> = {
           Home: points.length - 1, End: 0, ArrowLeft: i + 1, ArrowDown: i + 1,
-          ArrowRight: i - 1, ArrowUp: i - 1, Enter: i, ' ': i,
+          ArrowRight: i - 1, ArrowUp: i - 1,
         }
         if (!Object.hasOwn(keys, e.key)) return
         e.preventDefault()
         const id = points[Math.min(points.length - 1, Math.max(0, keys[e.key]))].version.id
-        onSelect(id)
         onFocus(id)
       }}
       onPointerMove={e => {
-        if (e.isPrimary && !e.buttons && e.pointerType !== 'touch') onFocus(atPointer(e))
+        if (e.isPrimary && !e.buttons && e.pointerType !== 'touch') onFocus(atPointer(e).version.id)
       }}
       onPointerDown={e => {
         if (!e.isPrimary || e.button !== 0) return
-        const id = atPointer(e)
-        pressed.current = () => onSelect(id)
-        onFocus(id)
+        const point = atPointer(e)
+        const row = rows[points.indexOf(point)]
+        pressed.current = () => onSelect(row)
+        onFocus(point.version.id)
       }}
-      onPointerUp={e => {
-        if (!e.isPrimary || e.button !== 0) return
+      onClick={() => {
         pressed.current?.()
-        pressed.current = undefined
+        dismiss()
       }}
       onPointerLeave={e => { if (e.pointerType !== 'touch') dismiss() }}
       onPointerCancel={dismiss}
@@ -133,7 +137,7 @@ export function ManifestHistoryChart({
             <text x={left - 7} y="4" textAnchor="end">{t.label}</text>
           </g>
         ))}
-        {end.x - rangeLeft > slot * 1.6 && (
+        {end && end.x - rangeLeft > slot * 1.6 && (
           <rect x={rangeLeft} width={end.x - rangeLeft + slot / 2} y={y(1)} height={bottom - y(1)} className="fill-accent/7" />
         )}
         <path d={`${path}V${bottom}H${left}Z`} fill={`url(#${gradient})`} />

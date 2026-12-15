@@ -1,4 +1,4 @@
-import type { ActivityDto, DiffSummaryDto, ManifestSummaryDto } from '../api/types'
+import type { ActivityDto, DiffSummaryDto, ManifestIdDto, ManifestSummaryDto } from '../api/types'
 import { classify } from './feed.ts'
 import { formatBytes } from './format.ts'
 
@@ -87,10 +87,24 @@ export function manifestHistory(versions: ManifestSummaryDto[], activity: Activi
       return { version, previous, kind: 'other', title: `Changes since #${previous.id}`, detail: 'Some intermediate versions are no longer available.' }
     }
     if (transition?.a !== previous.id) {
-      return { version, previous, kind: 'other', title: `Compare with #${previous.id}` }
+      return { version, previous, kind: 'other', title: `Changes since #${previous.id}` }
     }
     return { version, previous, ...describe(transition.diff) }
   })
+}
+
+// The listing is ascending. Anchor older pages to a retained ID so new
+// manifests don't shift the rows on every refresh. The extra summary is
+// both the predecessor of row 50 and the start of the next page.
+export function manifestPage(versions: ManifestSummaryDto[], ids: ManifestIdDto[], end?: number) {
+  const index = ids.findIndex(m => m.id === versions[0]?.id)
+  const offset = end === undefined ? 0 : index < 0 ? undefined : ids.length - index - 1
+  const count = Math.min(versions.length, historyLimit)
+  const newer = offset !== undefined && offset > historyLimit ? ids[index + historyLimit].id : undefined
+  const range = offset !== undefined && ids.length >= offset + count
+    ? `${offset + 1}–${offset + count} of ${ids.length.toLocaleString()}`
+    : String(count)
+  return { older: versions[historyLimit]?.id, newer, range }
 }
 
 export function signedChange(n: number, bytes = false) {
