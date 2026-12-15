@@ -3,6 +3,7 @@ import type { WalDto, WalSstDto, WalWriteStatsDto } from '../api/types'
 import { useEscape, ESCAPE_SOFT } from '../lib/escape'
 import { formatBytes, formatDuration } from '../lib/format'
 import { walLayout } from '../lib/wal'
+import { ChartTooltip } from './ChartTooltip'
 
 const clock = new Intl.DateTimeFormat(undefined, {
   hour: 'numeric', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3,
@@ -156,22 +157,14 @@ export const WalChart = memo(function WalChart({
           </p>
         )}
         {hit && (
-          <div
-            role="tooltip"
-            className="pointer-events-none absolute z-10 w-46 max-w-full rounded-lg bg-ink-1 px-3 py-2 text-xs text-white shadow-lg"
-            style={{
-              left: `clamp(0px, ${left + hit.x}px - 5.75rem, 100% - 11.5rem)`,
-              bottom: 185 - y(hit.file.size_bytes) + 7,
-            }}
-          >
-            <div className="flex justify-between gap-2 font-semibold">
-              <span className="font-mono">#{hit.file.id}</span>
-              <span>{formatBytes(hit.file.size_bytes)}</span>
-            </div>
-            <div className="mt-1 flex flex-wrap justify-between gap-x-2 text-[11px] text-ink-7">
-              <span>{(all ? dateClock : clock).format(hit.time)}</span><span>{hit.pending ? 'To replay' : 'In LSM'}</span>
-            </div>
-          </div>
+          <ChartTooltip
+            x={left + hit.x}
+            bottom={185 - y(hit.file.size_bytes) + 7}
+            id={hit.file.id}
+            value={formatBytes(hit.file.size_bytes)}
+            time={(all ? dateClock : clock).format(hit.time)}
+            label={hit.pending ? 'To replay' : 'In LSM'}
+          />
         )}
       </div>
       {all && bars.length > 0 && (

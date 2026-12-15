@@ -25,9 +25,9 @@ export function formatDuration(ms: number): string {
   return `${Math.round(s / 86400)}d`
 }
 
-export function formatRelative(iso: string | undefined): string {
+export function formatRelative(iso: string | undefined, now = Date.now()): string {
   if (!iso) return '—'
-  const ms = Date.now() - Date.parse(iso)
+  const ms = now - Date.parse(iso)
   const text = formatDuration(ms)
   return ms < 0 ? `in ${text}` : `${text} ago`
 }
