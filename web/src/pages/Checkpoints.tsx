@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom'
 import { useCheckpoints, useClones } from '../api/client'
-import { useDbPath } from '../lib/dbroute'
+import { dbLabel, useDbPath } from '../lib/dbroute'
 import { Panel } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'
 import { formatRelative, formatTime } from '../lib/format'
@@ -101,7 +101,7 @@ export default function Checkpoints() {
                       key={e.source_checkpoint_id}
                       className="rounded-md border border-ink-7/60 p-3 text-sm"
                     >
-                      <div className="font-mono text-ink-1">{e.path}</div>
+                      <div className="font-mono text-ink-1">{dbLabel(e.path)}</div>
                       <div className="mt-1 text-xs text-ink-4">
                         source checkpoint{' '}
                         <span className="font-mono">{e.source_checkpoint_id}</span>

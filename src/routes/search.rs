@@ -244,6 +244,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn discovery_preserves_literal_percent_escapes_when_opening_a_database() {
+        let store = Arc::new(InMemory::new());
+        let path = ObjectPath::parse("team/a%2Fwal").unwrap();
+        let db = slatedb::Db::open(path, store.clone()).await.unwrap();
+        db.close().await.unwrap();
+        let registry = registry(store, "");
+        let state = registry.resolve("mem:team/a%2Fwal").await.unwrap();
+        let (manifest, entries) = state.manifest_snapshot().await.unwrap();
+        assert_eq!(manifest.id(), entries.last().unwrap().id);
+    }
+
+    #[tokio::test]
     async fn root_sst_search_reflects_object_changes_between_listings() {
         let store = Arc::new(InMemory::new());
         let ulid = seed_sst(store.clone(), "").await.sst.id.value();

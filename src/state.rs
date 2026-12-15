@@ -176,13 +176,16 @@ impl AppState {
         object_store: Arc<dyn ObjectStore>,
         ttl: Duration,
     ) -> Self {
-        let admin = AdminBuilder::new(db_path.clone(), object_store.clone()).build();
-        let sst_reader = SstReader::new(db_path.clone(), object_store.clone(), None, None);
+        // Discovery returns an object_store Path spelling. Re-encoding it
+        // with Path::from would change literal percent escapes in DB names.
+        let root_path = Path::parse(&db_path).expect("discovery only returns valid object paths");
+        let admin = AdminBuilder::new(root_path.clone(), object_store.clone()).build();
+        let sst_reader = SstReader::new(root_path.clone(), object_store.clone(), None, None);
         Self {
             admin,
             sst_reader,
             object_store,
-            root_path: Path::from(db_path.clone()),
+            root_path,
             db_path,
             provider,
             latest_manifest: TtlCache::new(ttl),

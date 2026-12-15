@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { dbUrl, parseDbRoute } from '../src/lib/dbroute.ts'
+import { matchRoutes } from 'react-router-dom'
+import { findCompactionVersion, parseCompactionVersion } from '../src/lib/compactions.ts'
+import { dbLabel, dbSplat, dbUrl, parseDbRoute } from '../src/lib/dbroute.ts'
 import { classify, isFlushOrBookkeeping } from '../src/lib/feed.ts'
 import { manifestTotals, summarizeDiff } from '../src/lib/manifest.ts'
 
@@ -59,4 +61,62 @@ test('database switches preserve nested paths and drop DB-specific detail pages'
   assert.equal(parseDbRoute('prod', `db/compactions/job/${job}`).arg, job)
   assert.equal(parseDbRoute('prod').dbId, null)
   assert.equal(dbUrl('prod:team/a:b #1'), '/db/prod/team/a%3Ab%20%231')
+})
+
+function routeFor(url) {
+  const [{ params }] = matchRoutes([{ path: '/db/:store/*' }], url)
+  const { pathname, searchParams } = new URL(url, 'http://localhost')
+  return parseDbRoute(params.store, dbSplat(pathname), searchParams)
+}
+
+test('literal percent escapes in a DB name are decoded exactly once', () => {
+  assert.equal(dbUrl('prod:a%2Fwal'), '/db/prod/a%252Fwal')
+  assert.equal(routeFor('/db/prod/a%252Fwal').dbId, 'prod:a%2Fwal')
+  assert.equal(routeFor('/db/prod/a%2Fwal').page, 'wal')
+  assert.equal(dbSplat('/db/prod/unfinished%'), 'unfinished%')
+})
+
+test('store listings, root databases and database names ending in page names are distinct', () => {
+  const job = '01ARYZ6S41TSV4RRFFQ69G5FAV'
+  assert.equal(routeFor('/db/prod').dbId, null)
+  assert.equal(routeFor('/db/prod/').dbId, null)
+  assert.equal(dbLabel(''), '(root)')
+  assert.equal(dbUrl('prod:'), '/db/prod?overview')
+  assert.equal(dbUrl('prod:', '/lsm'), '/db/prod/lsm')
+  assert.equal(dbUrl('prod:team/wal'), '/db/prod/team/wal?overview')
+  assert.equal(routeFor('/db/prod/team/wal').dbId, 'prod:team')
+  for (const path of [
+    '', 'wal', 'team/wal', 'team/lsm', 'team/alerts', 'team/activity', 'team/manifests',
+    'team/compactions', 'team/checkpoints', 'team/garbage', 'team/manifests/12',
+    'team/compactions/diff', `team/compactions/job/${job}`, 'a:b #1?overview/lsm',
+    'a%2Fwal', 'a%2fwal', 'a%252Fwal', 'b%2Fc/wal', '100%',
+  ]) {
+    const id = `prod:${path}`
+    for (const [suffix, page] of [
+      ['', ''], ['?filter=abc', ''], ['/wal', 'wal'], ['/lsm?sst=ABC', 'lsm'],
+      ['/manifests/12', 'manifests/id'], ['/compactions/diff?a=1&b=2', 'compactions/diff'],
+      [`/compactions/job/${job}?version=3`, 'compactions/job'],
+    ]) {
+      const url = dbUrl(id, suffix)
+      const route = routeFor(url)
+      assert.equal(route.dbId, id, url)
+      assert.equal(route.page, page, url)
+      assert.equal(url.endsWith(suffix.replace(/^\?/, '')), true)
+    }
+  }
+})
+
+test('compaction versions require a valid decimal integer, including both sides of a diff', () => {
+  for (const raw of [null, '', ' ', '-1', '1.2', '2e3', '0x10', 'abc', '9007199254740992']) {
+    assert.equal(parseCompactionVersion(raw), undefined)
+  }
+  assert.equal(parseCompactionVersion('0'), 0)
+  assert.equal(parseCompactionVersion('042'), 42)
+})
+
+test('a missing compactions version returns null for React Query', () => {
+  const version = { id: 10, compactions: [] }
+  assert.equal(findCompactionVersion([version], 10), version)
+  assert.equal(findCompactionVersion([version], 9), null)
+  assert.equal(findCompactionVersion([], 9), null)
 })

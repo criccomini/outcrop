@@ -9,6 +9,7 @@ import {
 } from '../components/CompactionJobs'
 import { Panel } from '../components/Panel'
 import { StatusBadge } from '../components/StatusBadge'
+import { parseCompactionVersion } from '../lib/compactions'
 import { compactionJobSummary } from '../lib/feed'
 import { formatBytes } from '../lib/format'
 
@@ -80,14 +81,29 @@ function diffVersions(
 
 export default function CompactionsDiff() {
   const [params] = useSearchParams()
-  const a = Number(params.get('a'))
-  const b = Number(params.get('b'))
+  const dbPath = useDbPath()
+  const a = parseCompactionVersion(params.get('a'))
+  const b = parseCompactionVersion(params.get('b'))
+  if (a === undefined || b === undefined) {
+    return (
+      <Panel title="Invalid compaction versions">
+        Use non-negative integers for both a and b, or{' '}
+        <Link to={dbPath('/compactions')} className="text-accent hover:text-accent-high">
+          select two versions
+        </Link>
+        .
+      </Panel>
+    )
+  }
+  return <VersionDiff a={a} b={b} />
+}
+
+function VersionDiff({ a, b }: { a: number; b: number }) {
   const queryA = useCompactionsVersion(a)
   const queryB = useCompactionsVersion(b)
   const dbPath = useDbPath()
 
   const loading = queryA.isPending || queryB.isPending
-  const error = queryA.error ?? queryB.error
 
   return (
     <div>
@@ -118,14 +134,14 @@ export default function CompactionsDiff() {
       <div className="mt-6 space-y-5">
         {loading ? (
           <div className="py-12 text-center text-ink-4">Loading…</div>
-        ) : error ? (
+        ) : queryA.isError || queryB.isError ? (
           <div className="rounded-lg border border-accent/40 bg-accent-low px-4 py-3 text-accent-high">
-            {error.message}
+            {(queryA.error ?? queryB.error)?.message}
           </div>
-        ) : queryA.data === undefined || queryB.data === undefined ? (
+        ) : queryA.data === null || queryB.data === null ? (
           <Panel>
             <span className="text-sm text-ink-5">
-              {queryA.data === undefined ? `v${a}` : `v${b}`} not found
+              {queryA.data === null ? `v${a}` : `v${b}`} not found
               (possibly GC'd).
             </span>
           </Panel>

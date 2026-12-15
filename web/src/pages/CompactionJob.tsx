@@ -8,6 +8,7 @@ import { Panel } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'
 import { StatusBadge } from '../components/StatusBadge'
 import { keyText } from '../components/KeyDisplay'
+import { parseCompactionVersion } from '../lib/compactions'
 import { compactionJobSummary } from '../lib/feed'
 import { formatBytes, formatRelative, formatTime } from '../lib/format'
 import { ulidTimeMs } from '../lib/ulid'
@@ -40,8 +41,8 @@ export default function CompactionJob({ id }: { id: string }) {
   const [params] = useSearchParams()
   const dbPath = useDbPath()
   const raw = params.get('version')
-  const version = raw === null ? undefined : Number(raw)
-  if (raw !== null && (!/^\d+$/.test(raw) || !Number.isSafeInteger(version))) {
+  const version = parseCompactionVersion(raw)
+  if (raw !== null && version === undefined) {
     return (
       <Panel title="Invalid compaction version">
         Use a non-negative integer for the version or{' '}

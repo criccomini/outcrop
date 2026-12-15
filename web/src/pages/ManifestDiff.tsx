@@ -1,6 +1,6 @@
 import { Link, useSearchParams } from 'react-router-dom'
 import { useManifestDiff } from '../api/client'
-import { useDbPath } from '../lib/dbroute'
+import { dbLabel, useDbPath } from '../lib/dbroute'
 import type { SstViewDto } from '../api/types'
 import { Panel } from '../components/Panel'
 import { QueryGate } from '../components/QueryGate'
@@ -156,12 +156,12 @@ export default function ManifestDiff() {
                 <div className="space-y-1.5 text-sm">
                   {d.external_dbs_added.map((e) => (
                     <div key={e.source_checkpoint_id} className="text-accent-high">
-                      + {e.path} ({e.sst_count} shared SSTs)
+                      + {dbLabel(e.path)} ({e.sst_count} shared SSTs)
                     </div>
                   ))}
                   {d.external_dbs_removed.map((e) => (
                     <div key={e.source_checkpoint_id} className="text-ink-4 line-through">
-                      − {e.path}
+                      − {dbLabel(e.path)}
                     </div>
                   ))}
                 </div>

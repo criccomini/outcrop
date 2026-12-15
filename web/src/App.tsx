@@ -1,10 +1,13 @@
 import { useState } from 'react'
-import { Link, Navigate, NavLink, Route, Routes, useNavigate, useParams } from 'react-router-dom'
+import {
+  Link, Navigate, NavLink, Route, Routes,
+  useLocation, useNavigate, useParams, useSearchParams,
+} from 'react-router-dom'
 import { useDbs, useOverview } from './api/client'
 import { RefreshTimer } from './components/RefreshTimer'
 import { MobileSearch, SearchBar } from './components/SearchBar'
 import { ESCAPE_OVERLAY, useEscape } from './lib/escape'
-import { DbIdContext, dbUrl, parseDbRoute, type DbRoute } from './lib/dbroute'
+import { DbIdContext, dbLabel, dbSplat, dbUrl, parseDbRoute, type DbRoute } from './lib/dbroute'
 import Fleet from './pages/Fleet'
 import Overview from './pages/Overview'
 import Alerts from './pages/Alerts'
@@ -166,7 +169,7 @@ function SidebarNav({
               >
                 {list.map((d) => (
                   <option key={d.id} value={d.id}>
-                    {d.path} ({d.store})
+                    {dbLabel(d.path)} ({d.store})
                   </option>
                 ))}
               </select>
@@ -232,8 +235,10 @@ export default function App() {
 }
 
 function Layout() {
-  const { store, '*': splat } = useParams()
-  const route = parseDbRoute(store, splat)
+  const { store } = useParams()
+  const { pathname } = useLocation()
+  const [params] = useSearchParams()
+  const route = parseDbRoute(store, dbSplat(pathname), params)
   const { dbId } = route
   const [navOpen, setNavOpen] = useState(false)
   const [collapsed, setCollapsed] = useState(
@@ -353,7 +358,7 @@ function Layout() {
           <div className="ml-auto flex items-center gap-3">
             {dbId && (
               <span className="hidden font-mono text-xs text-ink-4 md:inline lg:hidden">
-                {dbId}
+                {store}:{dbLabel(route.path)}
               </span>
             )}
             {dbId && <MobileSearch key={dbId} dbId={dbId} />}

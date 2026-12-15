@@ -14,7 +14,7 @@ export function WalSstDrawer({
 }) {
   const dbId = useDbId()
   const dbPath = dbId.slice(dbId.indexOf(':') + 1)
-  const location = `${dbPath}/wal/${String(entry.id).padStart(20, '0')}.sst`
+  const location = `${dbPath ? dbPath + '/' : ''}wal/${String(entry.id).padStart(20, '0')}.sst`
   const unreplayed = entry.id > replayAfterWalId
   return (
     <Drawer title="WAL SST" id={`#${entry.id}`} onClose={onClose}>

@@ -2,7 +2,7 @@ import { useState } from 'react'
 import { Link, Navigate } from 'react-router-dom'
 import { useQueryClient } from '@tanstack/react-query'
 import { rescanDbs, useDbs, useOverview } from '../api/client'
-import { dbUrl } from '../lib/dbroute'
+import { dbLabel, dbUrl } from '../lib/dbroute'
 import type { DbInfoDto } from '../api/types'
 import { HelpTip } from '../components/HelpTip'
 import { Panel } from '../components/Panel'
@@ -21,7 +21,7 @@ function DbRow({ db }: { db: DbInfoDto }) {
           to={dbUrl(db.id)}
           className="font-medium text-accent hover:text-accent-high"
         >
-          {db.path}
+          {dbLabel(db.path)}
         </Link>
         {warnCount > 0 && (
           <Link

@@ -1,5 +1,6 @@
 import { keepPreviousData, useQuery } from '@tanstack/react-query'
 import type { QueryClient } from '@tanstack/react-query'
+import { findCompactionVersion } from '../lib/compactions'
 import { useDbId } from '../lib/dbroute'
 import type {
   ActivityDto,
@@ -116,7 +117,7 @@ export function fetchSearch(db: string, q: string): Promise<SearchDto> {
   return fetchJson(`${api(db)}/search?q=${encodeURIComponent(q)}`)
 }
 
-/** Forces a discovery rescan, then refreshes the cached list. */
+/** Request a discovery rescan and use the server's shared result. */
 export async function rescanDbs(queryClient: QueryClient): Promise<void> {
   const fresh = await fetchJson<DbsDto>('/api/dbs?rescan=1')
   queryClient.setQueryData(['dbs'], fresh)
@@ -288,15 +289,14 @@ export function useCompactionJob(ulid: string, version?: number) {
 /** One immutable `.compactions` version, via the ranged list endpoint. */
 export function useCompactionsVersion(id: number) {
   const db = useDbId()
-  return useQuery<VersionedCompactionsDto | undefined, ApiRequestError>({
+  return useQuery<VersionedCompactionsDto | null, ApiRequestError>({
     queryKey: [db, 'compactions-version', id],
     queryFn: async () => {
       const list = await fetchJson<VersionedCompactionsDto[]>(
         `${api(db)}/compactions?start=${id}&limit=1`,
       )
-      return list.find((v) => v.id === id)
+      return findCompactionVersion(list, id)
     },
-    enabled: Number.isFinite(id),
     // Immutable once present, but do not cache a miss forever.
     staleTime: (query) => (query.state.data ? Infinity : 0),
   })

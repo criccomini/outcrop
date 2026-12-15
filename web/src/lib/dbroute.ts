@@ -1,7 +1,7 @@
 import { createContext, useContext } from 'react'
 
-// DB paths can contain slashes. Only known pages at the end of the path
-// are reserved, so a DB name ending in one of them is ambiguous.
+// DB paths can contain slashes. A known suffix normally selects a page.
+// ?overview makes the entire path (including an empty one) the DB name.
 const DB_PAGES = [
   'alerts',
   'activity',
@@ -14,7 +14,7 @@ const DB_PAGES = [
 ] as const
 
 export interface DbRoute {
-  /** DB path within the store ('' on the store-listing page). */
+  /** DB path within the store ('' for both the root DB and store listing). */
   path: string
   /**
    * '' = overview; otherwise a DB_PAGES entry, or '{manifests|compactions}/diff'
@@ -57,11 +57,26 @@ function splitDbSplat(splat: string): DbRoute {
   return { path: segs.join('/'), page: '' }
 }
 
-export function parseDbRoute(store?: string, splat = '') {
-  const route = splitDbSplat(splat)
+// React Router replaces %2F with "/" again after decoding its splat, so
+// "a%252Fwal" would select the WAL page for "a". Decode the raw path once.
+export function dbSplat(pathname: string): string {
+  const raw = pathname.split('/').slice(3).join('/') // skip /db/:store
+  try {
+    return decodeURIComponent(raw)
+  } catch {
+    // Leave malformed percent escapes in hand-written URLs as literal text.
+    return raw
+  }
+}
+
+export function parseDbRoute(store?: string, splat = '', params?: URLSearchParams) {
+  const overview = params?.has('overview')
+  const route: DbRoute = overview
+    ? { path: splat.replace(/\/+$/, ''), page: '' }
+    : splitDbSplat(splat)
   return {
     ...route,
-    dbId: store && route.path ? `${store}:${route.path}` : null,
+    dbId: store && (overview || route.path || route.page) ? `${store}:${route.path}` : null,
     // Versions, jobs and diffs are DB-specific. Switch to the corresponding list.
     switchPath: route.page ? `/${route.page.split('/')[0]}` : '',
   }
@@ -76,8 +91,19 @@ export function useDbId(explicit?: string): string {
 }
 
 export function dbUrl(id: string, page = ''): string {
-  const path = id.replace(':', '/').split('/').map(encodeURIComponent).join('/')
-  return `/db/${path}${page}`
+  const separator = id.indexOf(':')
+  const store = id.slice(0, separator)
+  const path = id.slice(separator + 1)
+  const segments = [store, ...path.split('/')].filter(Boolean).map(encodeURIComponent)
+  const base = `/db/${segments.join('/')}`
+  if ((!page || page.startsWith('?')) && (!path || splitDbSplat(path).page)) {
+    return `${base}?overview${page.replace(/^\?/, '&')}`
+  }
+  return base + page
+}
+
+export function dbLabel(path: string): string {
+  return path || '(root)'
 }
 
 export function useDbPath(): (page: string) => string {
