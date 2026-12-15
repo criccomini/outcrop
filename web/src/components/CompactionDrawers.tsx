@@ -1,7 +1,9 @@
 import { useState } from 'react'
 import { Link } from 'react-router-dom'
 import type { CompactionDto, VersionedCompactionsDto } from '../api/types'
-import { destination, inputs, preciseClock, type JobHistory } from '../lib/compactionTimeline'
+import {
+  destination, elapsed, inputs, preciseClock, workerGroup, workerLabel, workerRuns, type JobHistory, type WorkerRun,
+} from '../lib/compactionTimeline'
 import { useDbPath } from '../lib/dbroute'
 import { formatBytes, formatTime } from '../lib/format'
 import { EstimatedInput, jobOutputs, outputsText } from './CompactionJobs'
@@ -46,7 +48,63 @@ function MergeDiagram({ job }: { job: CompactionDto }) {
   )
 }
 
-export function JobDrawer({ row, onClose }: { row: JobHistory; onClose: () => void }) {
+const executionGrid = 'grid grid-cols-[4.5rem_3rem_minmax(0,1fr)_3.25rem] items-center gap-1.5 px-1 text-[11px] tabular-nums'
+
+function ConcurrentExecution({ runs, jobId, runVersion, onOpen }: {
+  runs: WorkerRun[]; jobId: string; runVersion?: number; onOpen: (run: WorkerRun) => void
+}) {
+  const execution = workerGroup(runs, jobId, runVersion)
+  if (!execution) return null
+  const { selected, group, start, width } = execution
+  const multipleWorkers = group.some(r => r.workerId !== selected.workerId)
+  return (
+    <section aria-label="Concurrent execution" className="mt-4">
+      <div className="flex items-baseline justify-between gap-2">
+        <h4 className="text-sm font-semibold">Concurrent execution</h4>
+        <span className="font-mono text-[11px] text-ink-4">{preciseClock.format(start)}</span>
+      </div>
+      <div className={`${executionGrid} mt-2 h-6 text-ink-4`}>
+        <span>Segment</span>
+        <span className="text-right">Queued</span>
+        <div className="flex justify-between whitespace-nowrap text-[10px]">
+          <span>0</span><span className="max-[370px]:hidden">{elapsed(width / 2)}</span><span>{elapsed(width)}</span>
+        </div>
+        <span className="text-right">Run</span>
+      </div>
+      {group.map(run => {
+        const { job, segment } = run.row
+        const current = run === selected
+        const duration = run.end === run.start ? '<1 ms' : elapsed(run.end - run.start)
+        return (
+          <button key={run.version + job.id} type="button" disabled={current} aria-current={current}
+            title={`Job ${job.id} · ${preciseClock.format(run.start)}`}
+            onClick={() => onOpen(run)}
+            className={`${executionGrid} w-full rounded text-left focus-visible:outline-accent ${current ? 'bg-accent-low/50 text-accent-high' : 'cursor-pointer hover:bg-surface-0'}`}>
+            <span className="py-1 font-mono leading-4">
+              <span className="block truncate font-semibold" title={segment}>{segment}</span>
+              <span className="block truncate text-[10px] text-ink-4">{destination(job)}</span>
+              {multipleWorkers && <span className="block truncate text-[10px] text-ink-4" title={run.workerId}>
+                {run.workerId ? workerLabel(run.workerId) : '—'}
+              </span>}
+            </span>
+            <span className="text-right text-ink-4">{run.queued === undefined ? '—' : elapsed(run.queued)}</span>
+            <span className="relative flex h-full items-center border-x border-ink-7">
+              <i className="absolute inset-y-0 left-1/2 border-l border-ink-7" />
+              <span className={`absolute h-2.5 min-w-[2px] rounded-xs ${current ? 'bg-accent' : 'bg-ink-5'}`}
+                style={{ left: (run.start - start) * 100 / width + '%', width: (run.end - run.start) * 100 / width + '%' }} />
+            </span>
+            <span className="text-right font-semibold whitespace-nowrap">{duration}</span>
+          </button>
+        )
+      })}
+    </section>
+  )
+}
+
+export function JobDrawer({ row, history, now, runVersion, onOpen, onClose }: {
+  row: JobHistory; history: JobHistory[]; now: number; runVersion?: number
+  onOpen: (run: WorkerRun) => void; onClose: () => void
+}) {
   const dbPath = useDbPath()
   const [allFiles, setAllFiles] = useState(false)
   const { job, steps, version, created } = row
@@ -66,6 +124,7 @@ export function JobDrawer({ row, onClose }: { row: JobHistory; onClose: () => vo
       <div className="mt-2 flex justify-between text-xs text-ink-4">
         <span>Estimated input</span><EstimatedInput row={row} />
       </div>
+      <ConcurrentExecution runs={workerRuns(history, now)} jobId={job.id} runVersion={runVersion} onOpen={onOpen} />
       <div className="mt-4 mb-1 flex items-baseline justify-between gap-2">
         <h4 className="text-sm font-semibold">Status history</h4>
         <Link className="text-xs text-ink-4 hover:text-accent-high" to={dbPath('/compactions/' + version)}>Last seen in <span className="font-mono">v{version}</span></Link>

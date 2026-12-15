@@ -12,6 +12,7 @@ import { formatBytes, formatRelative, formatTime } from '../lib/format'
 const grid = 'grid w-full grid-cols-[3.5rem_2.5rem_minmax(0,1fr)_auto_0.75rem] items-center gap-x-1 gap-y-1 px-3 text-left sm:grid-cols-[var(--id-col,4.5rem)_minmax(4rem,0.8fr)_minmax(4rem,0.8fr)_minmax(0,2fr)_minmax(6.5rem,1.2fr)_minmax(5rem,1.45fr)_1rem] sm:gap-x-2 sm:px-5 @min-[54rem]:[--id-col:13rem]'
 const control = 'h-8 cursor-pointer rounded-md border border-ink-7 bg-surface-1 px-2 text-[11px] font-medium hover:bg-surface-0 focus-visible:outline-accent disabled:cursor-default disabled:opacity-40 sm:px-3 sm:text-xs'
 const pageSize = 50
+type Snapshot = { history: JobHistory[]; now: number }
 
 export default function Compactions() {
   const query = useCompactions(200)
@@ -33,12 +34,12 @@ export default function Compactions() {
 
 function History({ versions }: { versions: VersionedCompactionsDto[] }) {
   const [now, setNow] = useState(Date.now)
-  const [paused, setPaused] = useState<{ history: JobHistory[]; now: number }>()
+  const [paused, setPaused] = useState<Snapshot>()
   const [segment, setSegment] = useState('')
   const [highlight, setHighlight] = useState<string>()
   const [page, setPage] = useState(0)
   const jobsPanel = useRef<HTMLElement>(null)
-  const [selected, setSelected] = useState<{ row: JobHistory; follow: boolean }>()
+  const [selected, setSelected] = useState<{ row: JobHistory; follow: boolean; snapshot: Snapshot; runVersion?: number }>()
   const [comparison, setComparison] = useState<VersionedCompactionsDto[]>()
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
@@ -59,15 +60,16 @@ function History({ versions }: { versions: VersionedCompactionsDto[] }) {
   // when a live job leaves the retained window.
   const latest = selected?.follow && history.find(r => r.job.id === selected.row.job.id)
   const detail = latest || (selected && { ...selected.row, live: false })
+  const source = latest ? undefined : selected?.snapshot
   function showPage(index: number) {
     setPage(index)
     jobsPanel.current?.focus({ preventScroll: true })
     jobsPanel.current?.scrollIntoView({ block: 'start' })
   }
-  function open(row: JobHistory, follow = true) {
+  function open(row: JobHistory, snapshot?: Snapshot, runVersion?: number) {
     setComparison(undefined)
     setHighlight(undefined)
-    setSelected({ row, follow })
+    setSelected({ row, follow: !snapshot, snapshot: snapshot ?? { history, now }, runVersion })
   }
 
   return (
@@ -75,7 +77,7 @@ function History({ versions }: { versions: VersionedCompactionsDto[] }) {
       <CompactionTimeline
         rows={paused ? forSegment(paused.history) : rows} now={paused?.now ?? now}
         paused={!!paused} onTogglePause={() => setPaused(paused ? undefined : { history, now })}
-        highlight={highlight} onHighlight={setHighlight} onOpen={row => open(row, !paused)}
+        highlight={highlight} onHighlight={setHighlight} onOpen={(row, runVersion) => open(row, paused, runVersion)}
       />
       <section ref={jobsPanel} tabIndex={-1} className="@container scroll-mt-16 rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm outline-none" aria-label="Compaction jobs">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-4 pb-2 sm:px-5">
@@ -125,7 +127,11 @@ function History({ versions }: { versions: VersionedCompactionsDto[] }) {
           </div>
         )}
       </section>
-      {detail && <JobDrawer key={detail.job.id} row={detail} onClose={() => setSelected(undefined)} />}
+      {detail && (
+        <JobDrawer key={detail.job.id} row={detail} history={source?.history ?? history} now={source?.now ?? now}
+          runVersion={selected?.runVersion} onOpen={run => open(run.row, source, run.version)}
+          onClose={() => setSelected(undefined)} />
+      )}
       {comparison && <VersionsDrawer versions={comparison} onClose={() => setComparison(undefined)} />}
     </>
   )

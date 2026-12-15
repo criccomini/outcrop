@@ -9,6 +9,7 @@ export const preciseClock = new Intl.DateTimeFormat(undefined, {
 export interface JobStep {
   version: number
   status: string
+  workerId?: string
   at?: number
   end?: number
   gap: boolean
@@ -35,6 +36,10 @@ export function inputs(job: CompactionDto) {
 
 export function destination(job: CompactionDto) {
   return job.is_drain ? 'Drain' : `SR ${job.destination ?? '?'}`
+}
+
+export function workerLabel(id: string) {
+  return id.length > 10 ? '…' + id.slice(-8) : id
 }
 
 // The API lists snapshots newest first. Only the latest snapshot can tell us
@@ -64,8 +69,9 @@ export function jobHistory(versions: VersionedCompactionsDto[]): JobHistory[] {
       // A completed job can be carried through many more versions. Preserve
       // the first completion time even as the link to its last version changes.
       if (last && !gap && row.job.active) last.end = at
-      if (!last || last.status !== job.status || (gap && row.job.active)) {
-        row.steps.push({ version: v.id, status: job.status, at, end: at, gap })
+      const workerId = job.worker?.worker_id
+      if (!last || last.status !== job.status || (row.job.active && (gap || last.workerId !== workerId))) {
+        row.steps.push({ version: v.id, status: job.status, workerId, at, end: at, gap })
       }
       row.job = job
       row.version = v.id
@@ -78,8 +84,10 @@ export function jobHistory(versions: VersionedCompactionsDto[]): JobHistory[] {
 }
 
 export type Phase = 'submitted' | 'scheduled' | 'running' | 'commit' | 'failed'
+export type GroupBy = 'segment' | 'worker'
 export interface Interval {
   version: number
+  workerId?: string
   phase: Phase
   start: number
   end: number
@@ -88,16 +96,16 @@ export interface Interval {
 
 export interface JobBar {
   row: JobHistory
+  workerId?: string
   start: number
   end: number
   intervals: Interval[]
-  track: number
 }
 
 export interface Lane {
   id: string
   label: string
-  bars: JobBar[]
+  bars: (JobBar & { track: number; hitStart: number; hitEnd: number })[]
   tracks: number
 }
 
@@ -118,7 +126,7 @@ function phaseOf(status: string): Phase | undefined {
 
 // Preserve each attempt, including a worker releasing a claim back to the
 // scheduler. Never bridge a gap in retained versions or fill it with ULID time.
-function jobBars(row: JobHistory, now: number) {
+function jobBars(row: JobHistory, now: number, groupBy: GroupBy = 'segment') {
   const bars: JobBar[] = []
   let bar: JobBar | undefined
   for (const step of row.steps) {
@@ -126,33 +134,61 @@ function jobBars(row: JobHistory, now: number) {
     if (step.at === undefined || step.end === undefined || !phase) continue
     const live = row.live && step === row.steps.at(-1)
     const end = live ? Math.max(now, step.end) : step.end
-    if (!bar || step.gap) {
-      bar = { row, start: step.at, end, track: 0, intervals: [] }
+    // A claim identifies the worker for the preceding wait. A release or
+    // handoff starts a new attempt, even if the job ID is unchanged.
+    const waiting = phase === 'submitted' || phase === 'scheduled'
+    const newClaim = (waiting && bar?.intervals.at(-1)?.phase === 'running')
+      || (bar?.workerId && step.workerId && step.workerId !== bar.workerId)
+    if (!bar || step.gap || (groupBy === 'worker' && newClaim)) {
+      bar = { row, start: step.at, end, intervals: [] }
       bars.push(bar)
     }
+    bar.workerId ??= step.workerId
     bar.end = end
-    bar.intervals.push({ version: step.version, phase, start: step.at, end, live })
+    bar.intervals.push({ version: step.version, workerId: step.workerId, phase, start: step.at, end, live })
   }
   return bars
 }
 
-export function compactionTimeline(rows: JobHistory[], seconds: number, now: number) {
-  const bars = rows.flatMap(row => jobBars(row, now)).sort((a, b) => a.start - b.start)
+export function compactionTimeline(rows: JobHistory[], seconds: number, now: number, groupBy: GroupBy = 'segment', labelMs = 0) {
+  const bars = rows.flatMap(row => jobBars(row, now, groupBy)).sort((a, b) => a.start - b.start)
   // Keep the window moving between polls, even when every job has finished.
   // A fresh snapshot may be slightly newer than the last client clock tick.
   const end = bars.reduce((max, bar) => Math.max(max, bar.end), now)
   const start = end - seconds * 1000
-  const lanes = new Map<string, Lane>()
-  const runs: WorkerRun[] = []
+  const grouped = new Map<string, JobBar[]>()
   for (const bar of bars) {
     if (bar.end < start) continue
-    const { row } = bar
-    let lane = lanes.get(row.segmentId)
-    if (!lane) {
-      lane = { id: row.segmentId, label: row.segment, bars: [], tracks: 0 }
-      lanes.set(row.segmentId, lane)
-    }
-    lane.bars.push(bar)
+    const id = groupBy === 'worker' ? bar.workerId ?? '' : bar.row.segmentId
+    const lane = grouped.get(id)
+    if (lane) lane.push(bar)
+    else grouped.set(id, [bar])
+  }
+  const lanes = [...grouped].map(([id, jobs]): Lane => {
+    const label = groupBy === 'worker' ? id || 'Unassigned' : jobs[0].row.segment
+    const ends: number[] = []
+    const placed = jobs.map(bar => {
+      // Center the label and touch target on short bars without changing
+      // the measured interval. Keep the whole target inside the viewport.
+      const left = Math.max(start, bar.start)
+      const span = Math.max(bar.end - left, labelMs)
+      const hitStart = Math.max(start, Math.min(end - span, (left + bar.end - span) / 2))
+      const hitEnd = hitStart + span
+      const free = ends.findIndex(t => t < hitStart)
+      const track = free < 0 ? ends.length : free
+      ends[track] = hitEnd
+      return { ...bar, track, hitStart, hitEnd }
+    })
+    return { id, label, bars: placed, tracks: ends.length }
+  })
+  return { start, end, hasHistory: bars.length > 0, lanes: lanes.sort((a, b) => a.id.localeCompare(b.id)) }
+}
+
+// The drawer can open from any job in the retained history, including jobs
+// outside the visible time window or hidden by the segment filter.
+export function workerRuns(rows: JobHistory[], now: number) {
+  const runs: WorkerRun[] = []
+  for (const bar of rows.flatMap(row => jobBars(row, now))) {
     // Both waiting phases count toward the queue time for this attempt.
     let queued: number | undefined
     for (const part of bar.intervals) {
@@ -160,33 +196,25 @@ export function compactionTimeline(rows: JobHistory[], seconds: number, now: num
         queued = (queued ?? 0) + (part.end - part.start)
         continue
       }
-      if (part.phase === 'running' && part.end >= start) runs.push({ ...part, row, queued })
+      if (part.phase === 'running') runs.push({ ...part, row: bar.row, queued })
       queued = undefined
     }
   }
-  for (const lane of lanes.values()) {
-    const ends: number[] = []
-    for (const bar of lane.bars) {
-      const free = ends.findIndex(t => t < bar.start)
-      bar.track = free < 0 ? ends.length : free
-      ends[bar.track] = bar.end
-    }
-    lane.tracks = ends.length
-  }
-  runs.sort((a, b) => a.start - b.start || a.row.segmentId.localeCompare(b.row.segmentId))
-  const times = [...new Set(runs.map(r => r.start))]
-  return { start, end, hasHistory: bars.length > 0, lanes: [...lanes.values()].sort((a, b) => a.id.localeCompare(b.id)), runs, times }
+  return runs.sort((a, b) => a.start - b.start || a.row.segmentId.localeCompare(b.row.segmentId))
 }
 
-// Show workers already running when another one starts. Align their actual
-// start offsets so a partial overlap doesn't look like a simultaneous start.
-export function workerGroup(runs: WorkerRun[], at: number) {
-  const group = runs.filter(r => r.start === at || (r.start < at && r.end > at))
-  const start = group[0]?.start ?? at
+// Include peers that started partway through the selected run, but exclude
+// consecutive runs that only touch at an endpoint.
+export function workerGroup(runs: WorkerRun[], jobId: string, version?: number) {
+  const attempts = runs.filter(r => r.row.job.id === jobId)
+  const selected = attempts.find(r => r.version === version) ?? attempts.at(-1)
+  if (!selected) return
+  const group = runs.filter(r => r.start === selected.start || (r.start < selected.end && r.end > selected.start))
+  const start = group[0].start
   const duration = group.reduce((n, r) => Math.max(n, r.end - start), 0)
-  const unit = 10 ** Math.floor(Math.log10(Math.max(10, duration / 4)))
-  const scale = [1, 2, 5, 10].find(m => m * unit * 4 >= duration) ?? 10
-  return { group, start, width: scale * unit * 5 }
+  const unit = 10 ** Math.floor(Math.log10(Math.max(1, duration / 2)))
+  const scale = [1, 2, 2.5, 5, 10].find(m => m * unit * 2 >= duration && Number.isInteger(m * unit)) ?? 10
+  return { selected, group, start, width: scale * unit * 2 }
 }
 
 export function elapsed(ms: number) {

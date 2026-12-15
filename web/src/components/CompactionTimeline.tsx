@@ -1,9 +1,8 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import {
-  compactionTimeline, destination, elapsed, inputs, preciseClock, workerGroup,
-  type JobBar, type JobHistory, type Phase, type WorkerRun,
+  compactionTimeline, destination, elapsed, inputs, preciseClock, workerLabel,
+  type GroupBy, type JobBar, type JobHistory, type Phase,
 } from '../lib/compactionTimeline'
-import { ESCAPE_SOFT, useEscape } from '../lib/escape'
 import { formatBytes } from '../lib/format'
 import { EstimatedInput, jobOutputs } from './CompactionJobs'
 import { SegmentedControl } from './SegmentedControl'
@@ -13,39 +12,52 @@ const clock = new Intl.DateTimeFormat(undefined, {
 })
 const labels = { submitted: 'Submitted', scheduled: 'Scheduled', running: 'Running', commit: 'Awaiting commit', failed: 'Failed' }
 const color = { submitted: 'bg-ink-4', scheduled: 'bg-ink-6', running: 'bg-accent', commit: 'bg-teal-700', failed: 'bg-rose-600' }
-const grid = 'grid grid-cols-[2rem_3.75rem_3.25rem_minmax(0,1fr)] items-center gap-x-1.5 max-sm:pr-7 sm:grid-cols-[5rem_6rem_5rem_minmax(0,1fr)] sm:gap-x-3'
+const segmentLabelWidth = 36
 
 interface Actions {
   highlight?: string
   onHighlight: (id?: string) => void
-  onOpen: (row: JobHistory) => void
+  onOpen: (row: JobHistory, runVersion?: number) => void
 }
 
 export function CompactionTimeline({ rows, now, paused, onTogglePause, ...actions }: Actions & {
   rows: JobHistory[]; now: number; paused: boolean; onTogglePause: () => void
 }) {
   const [seconds, setSeconds] = useState(30)
-  const [selected, setSelected] = useState<number>()
+  const [groupBy, setGroupBy] = useState<GroupBy>('segment')
+  const byWorker = groupBy === 'worker'
   const [hover, setHover] = useState<{ key: string; button: HTMLButtonElement }>()
-  const { start, end, hasHistory, lanes, runs, times } = compactionTimeline(rows, seconds, now)
-  const at = times.find(time => time === selected)
-  // Once a selection leaves the window, widening the range shouldn't revive it.
-  useEffect(() => {
-    if (selected !== undefined && at === undefined) setSelected(undefined)
-  }, [selected, at])
-  useEscape(at !== undefined, () => setSelected(undefined), ESCAPE_SOFT)
+  const plot = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(0)
+  const labelMs = byWorker && width ? seconds * 1000 * segmentLabelWidth / width : 0
+  const { start, end, hasHistory, lanes } = compactionTimeline(rows, seconds, now, groupBy, labelMs)
+  useLayoutEffect(() => {
+    const el = plot.current
+    if (!el || !byWorker) return
+    const measure = () => setWidth(el.clientWidth)
+    const observer = new ResizeObserver(measure)
+    observer.observe(el)
+    measure()
+    return () => observer.disconnect()
+  }, [byWorker, hasHistory])
+  const trackHeight = byWorker ? 38 : 26
   const position = (ms: number) => Math.max(0, Math.min(100, (ms - start) / (end - start) * 100))
   const phases: Phase[] = ['submitted', 'scheduled', 'running', 'commit']
   if (lanes.some(l => l.bars.some(b => b.row.job.status === 'failed'))) phases.push('failed')
   const ticks = seconds === 10 ? 5 : 6
   const mobileTicks = seconds === 10 ? [0, 2, 5] : [0, 2, 4, 6]
-  const wide = lanes.some(l => l.label.length > 5)
+  const wide = byWorker || lanes.some(l => l.label.length > 5)
   const playback = paused ? 'Resume' : 'Pause'
 
   return (
     <section aria-label="Compaction timeline" className="rounded-lg border border-ink-7/60 bg-surface-1 px-3 py-4 shadow-sm sm:px-5">
-      <div className="flex items-center justify-between gap-2 max-[400px]:[&_button]:min-w-8 max-[400px]:[&_button]:px-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-2 max-[400px]:[&_button]:min-w-8 max-[400px]:[&_button]:px-1.5">
         <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">Compaction timeline</h2>
+        <div className="order-last flex items-center gap-2 md:order-none md:ml-auto md:mr-3">
+          <span className="text-xs text-ink-4">Group by</span>
+          <SegmentedControl<GroupBy> label="Group by" options={['segment', 'worker']} value={groupBy}
+            onChange={setGroupBy} format={value => value === 'segment' ? 'Segment' : 'Worker'} />
+        </div>
         <div className="flex shrink-0 items-center gap-2 sm:gap-3">
           <SegmentedControl label="Timeline range" options={[10, 30, 60]} value={seconds} onChange={setSeconds} format={n => n === 60 ? '1m' : n + 's'} />
           {(hasHistory || paused) && (
@@ -78,42 +90,36 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
             ))}
             <span className="ml-auto hidden sm:inline">{new Date(end).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}</span>
           </div>
-          <div className={`relative mt-4 mr-4 pt-7 pb-7 sm:mr-5 ${wide ? 'ml-16 sm:ml-28' : 'ml-10 sm:ml-14'}`}>
+          <div className={`relative mt-4 mr-4 pb-7 sm:mr-5 ${wide ? 'ml-20 sm:ml-28' : 'ml-10 sm:ml-14'}`}>
             {Array.from({ length: ticks + 1 }, (_, i) => (
-              <div key={i} className={`absolute inset-y-7 border-l border-ink-7/60 ${mobileTicks.includes(i) ? '' : 'max-sm:hidden'}`} style={{ left: (100 * i / ticks) + '%' }}>
+              <div key={i} className={`absolute top-0 bottom-7 border-l border-ink-7/60 ${mobileTicks.includes(i) ? '' : 'max-sm:hidden'}`} style={{ left: (100 * i / ticks) + '%' }}>
                 <span className="absolute top-full mt-1.5 -translate-x-1/2 text-[9px] text-ink-4 sm:text-[11px]">
                   {clock.format(start + (end - start) * i / ticks)}
                 </span>
               </div>
             ))}
-            {at !== undefined && (
-              <>
-                <div className="pointer-events-none absolute top-6 bottom-7 border-l border-dashed border-accent before:absolute before:-top-0.5 before:-left-[3.5px] before:size-1.5 before:rounded-full before:bg-accent"
-                  style={{ left: position(at) + '%' }} />
-                <div className="absolute top-0 rounded-md bg-accent-low/70 px-1.5 py-1 font-mono text-[10px] leading-3.5 font-semibold text-accent-high sm:text-[11px]"
-                  style={{ left: `clamp(-12px, ${position(at)}% - 46px, 100% - 84px)` }}>{preciseClock.format(at)}</div>
-              </>
-            )}
-            <div className="border-t border-ink-7/70">
+            <div ref={plot} className="border-t border-ink-7/70">
               {!lanes.length && (
                 <div className="relative grid h-24 place-items-center border-b border-ink-7/70 text-center text-xs text-ink-4">
                   <span className="bg-surface-1 px-2">No compactions in the last {seconds} seconds.</span>
                 </div>
               )}
               {lanes.map(lane => (
-                <div key={lane.id} className="relative border-b border-ink-7/70" style={{ height: lane.tracks * 26 + 12 }}>
-                  <span title={lane.label} className={`absolute top-1/2 right-full mr-1.5 -translate-y-1/2 truncate font-mono text-[11px] font-medium sm:mr-3 sm:text-xs ${wide ? 'max-w-14 sm:max-w-24' : 'max-w-9 sm:max-w-12'}`}>
-                    {lane.label}
+                <div key={lane.id} role="group" aria-label={byWorker && lane.id ? 'Worker ' + lane.id : lane.label}
+                  className="relative border-b border-ink-7/70" style={{ height: lane.tracks * trackHeight + 12 }}>
+                  <span title={lane.label} className={`absolute top-1/2 right-full mr-1.5 -translate-y-1/2 truncate font-mono text-[11px] font-medium sm:mr-3 sm:text-xs ${wide ? 'max-w-18 sm:max-w-24' : 'max-w-9 sm:max-w-12'}`}>
+                    {byWorker ? workerLabel(lane.label) : lane.label}
                   </span>
                   {lane.bars.map(bar => {
                     const { row } = bar
                     const id = row.job.id
-                    const key = id + '-' + bar.start
+                    const key = id + '-' + bar.intervals[0].version
                     const left = position(bar.start)
                     const right = position(bar.end)
                     const intervals = bar.intervals.filter(i => i.end >= start)
                     const run = intervals.filter(i => i.phase === 'running').at(-1)
-                    const pressed = run && at === run.start
+                    const hitLeft = position(bar.hitStart)
+                    const hitRight = position(bar.hitEnd)
                     const show = (button: HTMLButtonElement) => { setHover({ key, button }); actions.onHighlight(id) }
                     const hide = () => { setHover(undefined); actions.onHighlight() }
                     return (
@@ -121,20 +127,25 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
                         <button
                           aria-label={`Job ${id} · ${row.segment} · ${inputs(row.job)} to ${destination(row.job)} · ${row.job.status}`}
                           aria-describedby={hover?.key === key ? 'compaction-job-tooltip' : undefined}
-                          aria-pressed={pressed}
-                          aria-haspopup={run ? undefined : 'dialog'}
-                          className={`absolute flex h-[26px] min-w-1 cursor-pointer items-center rounded-sm focus-visible:outline-accent ${id === actions.highlight ? 'ring-1 ring-accent' : ''}`}
-                          style={{ top: 6 + bar.track * 26, left: `min(${left}%, 100% - 4px)`, width: right - left + '%' }}
-                          onClick={() => {
-                            hide()
-                            if (run) setSelected(pressed ? undefined : run.start)
-                            else actions.onOpen(row)
+                          aria-haspopup="dialog"
+                          className={`absolute flex min-w-1 cursor-pointer items-center rounded-sm focus-visible:outline-accent ${byWorker ? 'pt-3.5' : ''} ${id === actions.highlight ? 'ring-1 ring-accent' : ''}`}
+                          style={{
+                            top: 6 + bar.track * trackHeight, height: trackHeight,
+                            left: `min(${hitLeft}%, 100% - 4px)`, width: hitRight - hitLeft + '%',
+                            paddingLeft: `min(${left - hitLeft}%, ${hitRight - hitLeft}% - 4px)`,
+                            paddingRight: `min(${hitRight - right}%, ${hitRight - left}% - 4px)`,
                           }}
+                          onClick={() => { hide(); actions.onOpen(row, run?.version) }}
                           onPointerEnter={e => { if (e.pointerType === 'mouse') show(e.currentTarget) }}
                           onPointerLeave={hide} onBlur={hide}
                           onFocus={e => { if (e.target.matches(':focus-visible')) show(e.currentTarget) }}
                           onKeyDown={e => { if (e.key === 'Escape') hide() }}
                         >
+                          {byWorker && (
+                            <span className="absolute inset-x-0 top-0 truncate px-1 text-center font-mono text-[10px] leading-4 text-ink-3">
+                              {row.segment}
+                            </span>
+                          )}
                           {/* Weight phases by visible duration. Reserve a sliver for subpixel
                               transitions without extending the job or covering the next phase. */}
                           {intervals.map(i => (
@@ -153,9 +164,6 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
               ))}
             </div>
           </div>
-          {at !== undefined && (
-            <WorkerTimes {...actions} times={times} at={at} runs={runs} onSelect={setSelected} />
-          )}
           {paused && (
             <p role="status" className="mt-2 border-t border-ink-7/70 pt-2.5 text-[11px] text-ink-4">
               <span className="font-semibold text-accent-high">Paused at {clock.format(end)}.</span> The Jobs list is live.
@@ -198,7 +206,10 @@ function JobTooltip({ bar, button, center }: { bar: JobBar; button: HTMLButtonEl
       <div className="flex items-baseline gap-2 font-semibold">
         Job <span className="font-mono font-normal break-all text-ink-6">{job.id}</span>
       </div>
-      <div className="mt-1 font-semibold">{inputs(job)} → {destination(job)}</div>
+      <div className="mt-1 flex items-baseline gap-2 font-semibold">
+        <span className="truncate font-mono text-ink-6">{row.segment}</span>
+        <span className="shrink-0">{inputs(job)} → {destination(job)}</span>
+      </div>
       <div className="mt-2 grid grid-cols-[1fr_auto_auto] items-center gap-x-2 border-t border-white/15 pt-1.5 leading-5 text-ink-7 sm:gap-x-5">
         {steps.map((step, index) => {
           const interval = bar.intervals.find(i => i.version === step.version)
@@ -225,71 +236,6 @@ function JobTooltip({ bar, button, center }: { bar: JobBar; button: HTMLButtonEl
           {formatBytes(outputs.reduce((sum, o) => sum + o.est_bytes, 0))}
         </div>}
       </div>
-    </div>
-  )
-}
-
-function WorkerTimes({ runs, times, at, onSelect, onOpen, onHighlight, highlight }: Actions & {
-  runs: WorkerRun[]; times: number[]; at: number; onSelect: (time?: number) => void
-}) {
-  const { group, start, width } = workerGroup(runs, at)
-  const index = times.indexOf(at)
-  const ticks = [0, 1, 2, 3, 4, 5]
-  return (
-    <div className="border-t border-ink-7 pt-3.5">
-      <div className="flex items-center justify-between gap-2">
-        <div>
-          <h3 className="font-sans! text-sm font-semibold tracking-tight">Worker time</h3>
-          <p className="mt-0.5 text-[11px] text-ink-4 sm:text-xs">
-            {group.length} {group.length === 1 ? 'job' : 'jobs'} running at {preciseClock.format(at)}
-          </p>
-        </div>
-        <div className="flex shrink-0 divide-x divide-ink-7 rounded-md border border-ink-7 text-ink-3">
-          {[-1, 1].map(dir => (
-            <button key={dir} aria-label={dir === -1 ? 'Previous start time' : 'Next start time'}
-              className="grid size-8 cursor-pointer place-items-center enabled:hover:bg-surface-0 disabled:cursor-default disabled:opacity-35"
-              disabled={times[index + dir] === undefined} onClick={() => onSelect(times[index + dir])}>
-              <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-                <path d={dir === -1 ? 'm12 5-5 5 5 5' : 'm8 5 5 5-5 5'} />
-              </svg>
-            </button>
-          ))}
-          <button type="button" aria-label="Clear worker time selection" title="Clear selection"
-            className="grid size-8 cursor-pointer place-items-center hover:bg-surface-0"
-            onClick={() => onSelect()}>
-            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
-              <path d="m5 5 10 10M15 5 5 15" />
-            </svg>
-          </button>
-        </div>
-      </div>
-      <div className={`${grid} mt-3 h-6 text-[10px] text-ink-4 sm:text-[11px]`}>
-        <span>Seg<span className="hidden sm:inline">ment</span></span><span>Output</span><span className="pr-1 text-right">Queued</span>
-        <div className="relative h-full">
-          {ticks.map(i => <span key={i} className={`absolute top-1 whitespace-nowrap first:translate-x-0 last:-translate-x-full -translate-x-1/2 ${i > 0 && i < 5 ? 'max-sm:hidden' : ''}`}
-            style={{ left: i * 20 + '%' }}>{i === 0 ? '0' : elapsed(width * i / 5)}</span>)}
-        </div>
-      </div>
-      {group.map(r => {
-        const row = r.row
-        const right = (r.end - start) * 100 / width
-        return (
-          <button key={row.job.id + '-' + r.start} aria-haspopup="dialog" onClick={() => onOpen(row)}
-            onPointerEnter={e => { if (e.pointerType === 'mouse') onHighlight(row.job.id) }} onPointerLeave={() => onHighlight()}
-            className={`${grid} h-8 w-full cursor-pointer rounded text-left text-[10px] hover:bg-surface-0 focus-visible:outline-accent sm:text-xs ${highlight === row.job.id ? 'bg-surface-0' : ''}`}>
-            <span title={row.segment} className="truncate font-mono">{row.segment}</span>
-            <span className="truncate font-mono" title={destination(row.job)}>{destination(row.job)}</span>
-            <span className="pr-1 text-right text-ink-4">{r.queued !== undefined ? elapsed(r.queued) : '—'}</span>
-            <span className="relative h-full">
-              {ticks.map(i => <i key={i} className={`absolute inset-y-0 border-l border-ink-7/60 ${i > 0 && i < 5 ? 'max-sm:hidden' : ''}`} style={{ left: i * 20 + '%' }} />)}
-              <span className="absolute top-2.5 h-3 min-w-[2px] rounded-r-sm bg-accent"
-                style={{ left: (r.start - start) * 100 / width + '%', width: (r.end - r.start) * 100 / width + '%' }} />
-              <span className="absolute top-1/2 -translate-y-1/2 px-1 font-semibold whitespace-nowrap text-accent-high"
-                style={{ left: right + '%' }}>{elapsed(r.end - r.start)}</span>
-            </span>
-          </button>
-        )
-      })}
     </div>
   )
 }
