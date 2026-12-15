@@ -1,10 +1,6 @@
 import type { KeyDto } from '../api/types'
-
-export function keyText(k: KeyDto | undefined): string {
-  if (!k) return '—'
-  if (k.utf8 !== undefined) return k.utf8
-  return k.hex.length > 0 ? `0x${k.hex}` : '(empty)'
-}
+import { keyText } from '../lib/range'
+export { keyText }
 
 export function KeyDisplay({
   k,

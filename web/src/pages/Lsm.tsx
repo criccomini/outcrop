@@ -1,9 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useLsmSummary, useManifestIds } from '../api/client'
-import { HelpTip } from '../components/HelpTip'
-import { KeyRangeView, SizeView } from '../components/LsmTreeViz'
-import { Panel } from '../components/Panel'
+import { LsmTreeViz } from '../components/LsmTreeViz'
 import { QueryGate } from '../components/QueryGate'
 import { SstDetailDrawer } from '../components/SstDetailDrawer'
 import { keyText } from '../components/KeyDisplay'
@@ -86,9 +84,10 @@ export default function Lsm() {
                   <span className="font-mono">#{lsm.manifest_id}</span>
                 </span>
                 {idList.length > 1 && (
-                  <span className="flex items-center gap-3">
+                  <span className="flex max-w-full items-center gap-3">
                     <input
                       type="range"
+                      aria-label="Manifest version"
                       min={0}
                       max={idList.length - 1}
                       value={scrubIdx >= 0 ? scrubIdx : idList.length - 1}
@@ -100,9 +99,9 @@ export default function Lsm() {
                           idx === idList.length - 1 ? undefined : entry.id,
                         )
                       }}
-                      className="w-56 accent-[#b26844]"
+                      className="w-56 min-w-0 accent-[#b26844]"
                     />
-                    <span className="text-xs text-ink-5">
+                    <span className="shrink-0 text-xs text-ink-5">
                       #{idList[0]?.id} … #{idList[idList.length - 1]?.id}
                     </span>
                   </span>
@@ -167,43 +166,12 @@ export default function Lsm() {
                 </div>
               )}
 
-              <Panel
-                title="Levels by size"
-                action={
-                  <HelpTip>
-                    Bar length is proportional to level size. Views of the same
-                    SST share its width equally. Click a view for file details.
-                  </HelpTip>
-                }
-              >
-                <SizeView
-                  levels={lsm.levels}
-                  selected={selected}
-                  onSelect={setSelected}
-                />
-              </Panel>
-
-              <Panel
-                title="Key-range coverage"
-                action={
-                  <HelpTip>
-                    Horizontal position is the key space (rank-scaled).
-                    Translucent overlapping spans in L0 are SSTs a point read
-                    may have to consult — vertical overlap reads as read
-                    amplification. Levels too large to draw per-SST show a
-                    histogram instead: darker means more SSTs deep.
-                  </HelpTip>
-                }
-              >
-                <KeyRangeView
-                  levels={lsm.levels}
-                  bucketKeys={lsm.bucket_keys}
-                  manifestId={lsm.manifest_id}
-                  segment={lsm.segment}
-                  selected={selected}
-                  onSelect={setSelected}
-                />
-              </Panel>
+              <LsmTreeViz
+                key={`${manifestId ?? 'live'}:${lsm.segment ?? 'root'}`}
+                summary={lsm}
+                selected={selected}
+                onSelect={setSelected}
+              />
             </div>
           )
         }}

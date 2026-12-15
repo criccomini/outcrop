@@ -1,354 +1,289 @@
-import { Fragment, useMemo, useState } from 'react'
-import { useLevelSlice } from '../api/client'
-import type { KeyDto, LevelSummaryDto } from '../api/types'
+import { Fragment, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import type { LsmSummaryDto } from '../api/types'
 import { formatBytes } from '../lib/format'
-import { effectiveBounds, formatEffectiveRange, sstTitle } from '../lib/range'
-import { keyText } from './KeyDisplay'
+import { layoutLevels, type RangeBar, type SstLayout } from '../lib/lsm'
+import { keyText, sstTitle } from '../lib/range'
+import { HelpTip } from './HelpTip'
+import { BucketSlice, CoverageStrip } from './LsmHistogram'
+import { Panel } from './Panel'
+import './LsmTreeViz.css'
 
-const RUN_COLORS = ['#3d4856', '#5e6878', '#8b94a3', '#586e84', '#70869c']
-const L0_COLOR = '#b26844'
+type Layout = ReturnType<typeof layoutLevels>
 
-function levelColor(level: LevelSummaryDto, index: number): string {
-  // L0 is always the first level, so runs start at index 1.
-  return level.is_l0 ? L0_COLOR : RUN_COLORS[(index - 1) % RUN_COLORS.length]
+interface ChartProps {
+  layout: Layout
+  active?: SstLayout
+  onPreview: (viewId: string) => void
+  onSelect: (ulid: string) => void
 }
 
-/** Bars scaled by size: how much data lives in each level. */
-export function SizeView({
-  levels,
-  selected,
-  onSelect,
-}: {
-  levels: LevelSummaryDto[]
+interface TreeProps {
+  summary: LsmSummaryDto
   selected: string | null
   onSelect: (ulid: string) => void
-}) {
-  const maxBytes = Math.max(...levels.map((l) => l.est_bytes), 1)
+}
+
+export function LsmTreeViz({ summary, selected, onSelect }: TreeProps) {
+  const { levels, bucket_keys } = summary
+  const layout = useMemo(() => layoutLevels(levels, bucket_keys), [levels, bucket_keys])
+  const [previewId, setPreviewId] = useState<string | null>(null)
+
+  // A drawer link identifies a physical file. Keep the exact view the user
+  // inspected when that file has several projections in the live summary.
+  const files = layout.flatMap(({ files }) => files ?? [])
+  const preview = files.find((f) => f.sst.view_id === previewId)
+  const drawerFile = selected && selected !== preview?.sst.ulid
+    ? files.find((f) => f.sst.ulid === selected)
+    : undefined
+  const active = drawerFile ?? preview ?? files.find((f) => f.bounds) ?? files[0]
+  const chart = { layout, active, onPreview: setPreviewId, onSelect }
+
   return (
-    <div className="space-y-1.5">
-      {levels.map((level, i) => {
-        const color = levelColor(level, i)
-        // Split one physical file's share of the bar equally among its views.
-        const viewCounts = new Map<string, number>()
-        for (const sst of level.ssts ?? []) {
-          const id = sst.ulid
-          viewCounts.set(id, (viewCounts.get(id) ?? 0) + 1)
-        }
-        return (
-          <div key={level.label} className="flex items-center gap-3">
-            <LevelLabel level={level} />
-            {/* The percentage must resolve against this track, not the row:
-                sized against the row, the 100% bar gets flex-shrunk while
-                smaller bars don't, distorting the proportions. */}
-            <div className="min-w-0 flex-1">
+    <div className="lsm-charts isolate space-y-4">
+      <Panel>
+        <div className="flex items-center justify-between">
+          <h3 className="text-lg sm:text-xl">Key-range coverage</h3>
+          <HelpTip>
+            Keys are spaced by rank. Overlapping ranges occupy separate rows.
+            A read may need to check several SSTs at the same position.
+            Large levels show a histogram. Darker buckets have more overlapping
+            SSTs. Select a bucket to list them.
+          </HelpTip>
+        </div>
+        {active ? (
+          <p className="mt-1 text-xs text-ink-4">
+            Hover to preview an SST. Click or tap a bar for file details.
+          </p>
+        ) : levels.some((level) => level.sst_count > 0) && (
+          <p className="mt-1 text-xs text-ink-4">
+            Keys are spaced by rank. Select a shaded bucket to list its SSTs.
+          </p>
+        )}
+        <div className="-mx-1 mt-4 max-h-[max(22rem,58dvh)] scroll-pt-8 overflow-y-auto px-1">
+          <KeyRangeView {...chart} summary={summary} selected={selected} />
+        </div>
+      </Panel>
+      <Panel>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <h3 className="text-lg sm:text-xl">Levels by size</h3>
+          <span className="ml-auto hidden text-xs text-ink-4 sm:inline">
+            Bar width shows file size
+          </span>
+          <HelpTip>
+            Each level is scaled to the largest level. Views of one SST share
+            its width equally. Select a bar to inspect the file.
+          </HelpTip>
+        </div>
+        <SizeView {...chart} />
+      </Panel>
+    </div>
+  )
+}
+
+function SstBar({
+  file,
+  chart,
+  style,
+}: {
+  file: SstLayout
+  chart: ChartProps
+  style: CSSProperties
+}) {
+  const { sst, level } = file
+  const active = file === chart.active
+  const title = sstTitle(sst)
+  return (
+    <button
+      type="button"
+      className={`lsm-bar ${level.is_l0 ? 'lsm-l0' : ''} ${active ? 'is-active' : ''}`}
+      style={style}
+      title={title}
+      aria-label={`${level.label} · ${title}`}
+      onPointerEnter={(e) => {
+        if (e.pointerType !== 'touch') chart.onPreview(sst.view_id)
+      }}
+      onFocus={() => chart.onPreview(sst.view_id)}
+      onClick={() => {
+        chart.onPreview(sst.view_id)
+        chart.onSelect(sst.ulid)
+      }}
+    >
+      <span className="lsm-caption">
+        <span>
+          <span className="lsm-long">…{sst.ulid.slice(-6, -3)}</span>
+          <span className="lsm-short">{sst.ulid.slice(-3, -2)}</span>
+          {sst.ulid.slice(-2)}
+        </span>
+      </span>
+    </button>
+  )
+}
+
+function SizeView(chart: ChartProps) {
+  const maxBytes = Math.max(...chart.layout.map(({ level }) => level.est_bytes), 1)
+  return (
+    <div className="space-y-2">
+      {chart.layout.map(({ level, files }) => (
+        <div key={level.label} className="lsm-level">
+          <LevelLabel label={level.label} detail={formatBytes(level.est_bytes)} />
+          <div className="min-w-0 flex-1">
+            {level.sst_count === 0 ? (
+              <span className="text-xs text-ink-4">empty</span>
+            ) : (
               <div
-                className="flex h-7 gap-px"
-                style={{
-                  width: `${Math.max((level.est_bytes / maxBytes) * 100, 1)}%`,
-                }}
+                className="lsm-sizes flex"
+                style={{ width: `${Math.max((level.est_bytes / maxBytes) * 100, 1)}%` }}
               >
-                {level.ssts !== undefined ? (
-                  level.ssts.map((sst) => (
-                    <button
-                      key={sst.view_id}
-                      title={sstTitle(sst)}
-                      onClick={() => onSelect(sst.ulid)}
-                      className={`relative min-w-0.5 rounded-[2px] transition-[opacity,filter] hover:z-10 hover:brightness-110 hover:ring-2 hover:ring-accent ${
-                        selected === sst.ulid ? 'ring-2 ring-accent-high' : ''
-                      }`}
-                      style={{
-                        backgroundColor: color,
-                        flexGrow:
-                          Math.max(sst.est_bytes, 1) /
-                          (viewCounts.get(sst.ulid) ?? 1),
-                      }}
+                {files ? (
+                  files.map((file) => (
+                    <SstBar
+                      key={file.sst.view_id}
+                      file={file}
+                      chart={chart}
+                      style={{ flexGrow: file.sizeWeight }}
                     />
                   ))
                 ) : (
                   <div
-                    title={`${level.sst_count.toLocaleString()} SSTs · ${formatBytes(level.est_bytes)}\nToo many to draw — click a bucket in the key-range view to list SSTs`}
-                    className="flex-1 rounded-[2px]"
-                    style={{ backgroundColor: color }}
-                  />
-                )}
-                {level.sst_count === 0 && (
-                  <div className="self-center text-xs text-ink-5">empty</div>
-                )}
-              </div>
-            </div>
-          </div>
-        )
-      })}
-    </div>
-  )
-}
-
-/**
- * Levels positioned in the global key space, rank-scaled via the summary's
- * bucket edges so skewed keyspaces stay readable. Small levels render each
- * SST as a clickable span; large ones render their coverage histogram, with
- * darkness = how many SSTs deep a read at that key goes (read amplification).
- */
-export function KeyRangeView({
-  levels,
-  bucketKeys,
-  manifestId,
-  segment,
-  selected,
-  onSelect,
-}: {
-  levels: LevelSummaryDto[]
-  bucketKeys: KeyDto[]
-  manifestId: number
-  segment?: number
-  selected: string | null
-  onSelect: (ulid: string) => void
-}) {
-  // Histogram-only levels drill down by bucket: clicking one fetches and
-  // lists the SSTs overlapping that bucket's key range.
-  const [probe, setProbe] = useState<{ label: string; bucket: number } | null>(
-    null,
-  )
-  // Position a key at bucket resolution by binary-searching the bucket
-  // edges — the same x-axis the histograms use, so detailed and
-  // aggregated levels line up.
-  const posOf = useMemo(() => {
-    const edges = bucketKeys.map((k) => k.hex)
-    return (hex: string) => {
-      if (edges.length < 2) return 0
-      let lo = 0
-      let hi = edges.length
-      while (lo < hi) {
-        const mid = (lo + hi) >> 1
-        if (edges[mid] < hex) lo = mid + 1
-        else hi = mid
-      }
-      // Sparse trees repeat bucket edges. Anchor a key at its first occurrence.
-      const bucket = edges[lo] === hex ? lo : Math.max(lo - 1, 0)
-      return bucket / (edges.length - 1)
-    }
-  }, [bucketKeys])
-
-  return (
-    <div className="space-y-1.5">
-      {levels.map((level, i) => {
-        const color = levelColor(level, i)
-        const probed = probe !== null && probe.label === level.label
-        return (
-          <Fragment key={level.label}>
-            <div className="flex items-center gap-3">
-              <LevelLabel level={level} />
-              <div className="relative h-5 flex-1 overflow-hidden rounded-sm bg-surface-2">
-                {level.sst_count === 0 ? (
-                  <span className="px-1 text-xs text-ink-5">empty</span>
-                ) : level.ssts !== undefined ? (
-                  level.ssts.map((sst) => {
-                    const bounds = effectiveBounds(sst)
-                    if (!bounds) return null
-                    const minWidth = 0.4
-                    const left = Math.min(
-                      posOf(bounds.start.hex) * 100,
-                      100 - minWidth,
-                    )
-                    const width = Math.max(
-                      posOf(bounds.end.hex) * 100 - left,
-                      minWidth,
-                    )
-                    return (
-                      <button
-                        key={sst.view_id}
-                        title={sstTitle(sst)}
-                        onClick={() => onSelect(sst.ulid)}
-                        className={`absolute top-0.5 bottom-0.5 rounded-[2px] transition-[opacity,filter] hover:z-10 hover:opacity-100 hover:brightness-110 hover:ring-2 hover:ring-accent ${
-                          selected === sst.ulid ? 'ring-2 ring-accent-high' : ''
-                        }`}
-                        style={{
-                          left: `${left}%`,
-                          width: `${width}%`,
-                          backgroundColor: color,
-                          opacity: level.is_l0 ? 0.55 : 0.9,
-                        }}
-                      />
-                    )
-                  })
-                ) : (
-                  <CoverageStrip
-                    level={level}
-                    color={color}
-                    bucketKeys={bucketKeys}
-                    activeBucket={probed ? probe.bucket : null}
-                    onBucket={(bucket) =>
-                      setProbe(
-                        probed && probe.bucket === bucket
-                          ? null
-                          : { label: level.label, bucket },
-                      )
-                    }
+                    title={`${level.sst_count.toLocaleString()} SSTs · ${formatBytes(level.est_bytes)}\nSelect a key-range bucket to list SSTs`}
+                    className={`w-full self-center rounded-sm ${level.is_l0 ? 'bg-accent' : 'bg-ink-4'}`}
                   />
                 )}
               </div>
-            </div>
-            {probed && (
-              <BucketSlice
-                level={level}
-                manifestId={manifestId}
-                segment={segment}
-                start={bucketKeys[probe.bucket]}
-                end={bucketKeys[probe.bucket + 1]}
-                selected={selected}
-                onSelect={onSelect}
-                onClose={() => setProbe(null)}
-              />
             )}
-          </Fragment>
-        )
-      })}
+          </div>
+        </div>
+      ))}
     </div>
   )
 }
 
-/**
- * Drill-down panel for one histogram bucket of a level too large for
- * inline per-SST detail: fetches the SSTs overlapping the bucket's key
- * range on demand and lists them as clickable chips.
- */
-function BucketSlice({
-  level,
-  manifestId,
-  segment,
-  start,
-  end,
-  selected,
-  onSelect,
-  onClose,
-}: {
-  level: LevelSummaryDto
-  manifestId: number
-  segment?: number
-  start?: KeyDto
-  end?: KeyDto
-  selected: string | null
-  onSelect: (ulid: string) => void
-  onClose: () => void
-}) {
-  const slice = useLevelSlice({
-    manifestId,
-    segment,
-    run: level.run_id,
-    start: start?.hex,
-    end: end?.hex,
-  })
+function KeyRangeView(props: ChartProps & TreeProps) {
+  const { summary, selected, onSelect, layout, active } = props
+  const { bucket_keys: edges, manifest_id, segment } = summary
+  const [probe, setProbe] = useState<{ label: string; bucket: number } | null>(null)
   return (
-    <div className="ml-[7.75rem] rounded-md border border-ink-7 bg-surface-2 px-3 py-2 text-xs">
-      <div className="mb-1.5 flex items-baseline gap-2">
-        <span className="font-semibold text-ink-2">{level.label}</span>
-        <span className="text-ink-4">
-          SSTs covering ≈ {start ? keyText(start) : '…'} …{' '}
-          {end ? keyText(end) : '…'}
-          {slice.data && ` (${slice.data.total.toLocaleString()})`}
-        </span>
-        <button
-          onClick={onClose}
-          className="ml-auto rounded px-1.5 text-ink-4 hover:bg-surface-3 hover:text-ink-1"
-          aria-label="Close SST list"
-        >
-          ✕
-        </button>
+    <div className="relative py-0.5">
+      {active?.bounds && <RangeGuides file={active} />}
+      <div className="divide-y divide-ink-7">
+        {layout.map(({ level, files, rows }) => {
+          const probed = !files && probe?.label === level.label
+          return (
+            <Fragment key={level.label}>
+              <div className="lsm-level py-1.5 first:pt-0 last:pb-0">
+                <LevelLabel
+                  label={level.label}
+                  detail={`${level.sst_count.toLocaleString()} SST${level.sst_count === 1 ? '' : 's'}`}
+                />
+                <div className="min-w-0 flex-1">
+                  {!files ? (
+                    <CoverageStrip
+                      level={level}
+                      color={level.is_l0 ? 'var(--color-accent)' : 'var(--color-ink-3)'}
+                      bucketKeys={edges}
+                      activeBucket={probed ? probe.bucket : null}
+                      onBucket={(bucket) =>
+                        setProbe(probed && probe.bucket === bucket ? null : { label: level.label, bucket })
+                      }
+                    />
+                  ) : rows.length === 0 ? (
+                    <div className="lsm-track flex items-center">
+                      <span className="relative pl-1 text-xs text-ink-4">
+                        {level.sst_count ? 'No visible ranges' : 'empty'}
+                      </span>
+                    </div>
+                  ) : (
+                    rows.map((row, i) => (
+                      <div key={i} className="lsm-track">
+                        {row.map((file) => (
+                          <SstBar
+                            key={file.sst.view_id}
+                            file={file}
+                            chart={props}
+                            style={{ left: `${file.left}%`, width: `${file.right - file.left}%` }}
+                          />
+                        ))}
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+              {probed && (
+                <BucketSlice
+                  level={level}
+                  manifestId={manifest_id}
+                  segment={segment}
+                  start={edges[probe.bucket]}
+                  end={edges[probe.bucket + 1]}
+                  selected={selected}
+                  onSelect={onSelect}
+                  onClose={() => setProbe(null)}
+                />
+              )}
+            </Fragment>
+          )
+        })}
       </div>
-      {slice.isPending && <div className="text-ink-4">Loading…</div>}
-      {slice.error && (
-        <div className="text-ink-4">{slice.error.message}</div>
-      )}
-      {slice.data && (
-        <div className="flex flex-wrap gap-1">
-          {slice.data.ssts.map((sst) => {
-            const ulid = sst.ulid
-            return (
-              <button
-                key={sst.view_id}
-                title={sstTitle(sst)}
-                onClick={() => onSelect(ulid)}
-                className={`break-all rounded border bg-surface-1 px-2 py-0.5 font-mono transition-colors ${
-                  selected === ulid
-                    ? 'border-accent-high text-accent-high'
-                    : 'border-ink-6 text-ink-3 hover:border-accent hover:text-ink-1'
-                }`}
-              >
-                …{ulid.slice(-6)} · {formatBytes(sst.est_bytes)}
-                {sst.visible_range && ` · ${formatEffectiveRange(sst)}`}
-              </button>
-            )
-          })}
-          {slice.data.truncated && (
-            <span className="self-center text-ink-5">
-              +{(slice.data.total - slice.data.ssts.length).toLocaleString()}{' '}
-              more not shown
-            </span>
-          )}
-          {slice.data.total === 0 && (
-            <span className="text-ink-5">no SSTs overlap this bucket</span>
+    </div>
+  )
+}
+
+// Allow room for eight monospace characters and a small gap between labels.
+const LABEL_WIDTH = 64
+
+/** Keep labels inside the track. Nearby endpoints share one label. */
+function RangeGuides({ file }: { file: RangeBar }) {
+  const axis = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(0)
+  useLayoutEffect(() => {
+    const el = axis.current!
+    const observer = new ResizeObserver(() => setWidth(el.clientWidth))
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+
+  const { bounds, left, right, level } = file
+  const start = Array.from(keyText(bounds.start)).slice(-8).join('')
+  const end = Array.from(keyText(bounds.end)).slice(-8).join('')
+  const point = bounds.start.hex === bounds.end.hex
+  const tone = level.is_l0 ? 'text-accent-high' : 'text-ink-3'
+  function center(percent: number, half = LABEL_WIDTH / 2) {
+    return Math.max(half, Math.min(width - half, width * percent / 100))
+  }
+  const a = center(left)
+  const b = center(right)
+  return (
+    <>
+      <div aria-hidden="true" className="sticky top-0 z-6 mb-2 h-5 bg-surface-1 text-[11px] text-ink-4 sm:text-xs">
+        Key suffix
+        <div ref={axis} className={`lsm-guides ${tone}`}>
+          {point ? (
+            <code style={{ left: a }}>{start}</code>
+          ) : b - a < LABEL_WIDTH ? (
+            <code style={{ left: center((left + right) / 2, LABEL_WIDTH + 8) }}>
+              {start} → {end}
+            </code>
+          ) : (
+            <>
+              <code style={{ left: a }}>{start}</code>
+              <code style={{ left: b }}>{end}</code>
+            </>
           )}
         </div>
-      )}
-    </div>
+      </div>
+      <div aria-hidden="true" className={`lsm-guides pointer-events-none ${tone}`}>
+        <span style={{ left: `${left}%` }} />
+        {!point && <span style={{ left: `${right}%` }} />}
+      </div>
+    </>
   )
 }
 
-/**
- * Histogram strip for a level too large to draw per-SST. Buckets with any
- * coverage are clickable and open the per-bucket SST drill-down.
- */
-function CoverageStrip({
-  level,
-  color,
-  bucketKeys,
-  activeBucket,
-  onBucket,
-}: {
-  level: LevelSummaryDto
-  color: string
-  bucketKeys: KeyDto[]
-  activeBucket: number | null
-  onBucket: (bucket: number) => void
-}) {
-  const maxDepth = Math.max(...level.coverage, 1)
+function LevelLabel({ label, detail }: { label: string; detail: string }) {
   return (
-    <div className="flex h-full w-full">
-      {level.coverage.map((depth, i) => {
-        const a = bucketKeys[i]
-        const b = bucketKeys[i + 1]
-        const range = a && b ? `≈ ${keyText(a)} … ${keyText(b)}` : ''
-        return (
-          <button
-            key={i}
-            disabled={depth === 0}
-            onClick={() => onBucket(i)}
-            title={
-              depth > 0
-                ? `${range}\n${depth} SST${depth === 1 ? '' : 's'} deep\nClick to list SSTs`
-                : undefined
-            }
-            className={`relative h-full flex-1 transition-[opacity,filter] enabled:hover:z-10 enabled:hover:brightness-110 enabled:hover:ring-2 enabled:hover:ring-accent ${
-              activeBucket === i ? 'ring-2 ring-inset ring-accent-high' : ''
-            }`}
-            style={{
-              backgroundColor: color,
-              opacity: depth === 0 ? 0 : 0.3 + 0.6 * (depth / maxDepth),
-            }}
-          />
-        )
-      })}
-    </div>
-  )
-}
-
-function LevelLabel({ level }: { level: LevelSummaryDto }) {
-  return (
-    <div className="w-28 shrink-0 text-right">
-      <span className="text-sm font-semibold text-ink-2">{level.label}</span>
-      <span className="ml-2 text-xs text-ink-4">
-        {level.sst_count.toLocaleString()} · {formatBytes(level.est_bytes)}
-      </span>
+    <div className="lsm-label text-sm leading-4 font-semibold text-ink-2">
+      {label}
+      <div className="text-[11px] font-normal text-ink-4 sm:text-xs">{detail}</div>
     </div>
   )
 }

@@ -1,0 +1,167 @@
+.lsm-charts {
+  --lsm-rail: 5.25rem;
+  --lsm-height: 24px;
+  --lsm-pitch: 30px;
+}
+
+@media (width < 40rem) {
+  .lsm-charts {
+    --lsm-rail: 4rem;
+    --lsm-height: 26px;
+    --lsm-pitch: 36px;
+  }
+}
+
+.lsm-level {
+  display: flex;
+  align-items: center;
+}
+
+.lsm-label {
+  width: var(--lsm-rail);
+  flex-shrink: 0;
+  overflow-wrap: anywhere;
+  padding-right: 4px;
+}
+
+.lsm-level:has(.lsm-track + .lsm-track) .lsm-label {
+  align-self: start;
+}
+
+.lsm-guides {
+  position: absolute;
+  inset: 0 0 0 var(--lsm-rail);
+}
+
+.lsm-guides code {
+  position: absolute;
+  transform: translateX(-50%);
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.lsm-guides span {
+  position: absolute;
+  top: 22px;
+  bottom: 0;
+  z-index: 2;
+  border-left: 1px dashed currentColor;
+  opacity: 0.72;
+}
+
+.lsm-guides span::before {
+  content: '';
+  position: absolute;
+  top: -2px;
+  left: -3px;
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.lsm-track,
+.lsm-sizes {
+  position: relative;
+  height: var(--lsm-pitch);
+}
+
+.lsm-track::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  height: var(--lsm-height);
+  margin: auto;
+  background: var(--color-surface-0);
+  border-radius: 4px;
+}
+
+.lsm-sizes > div {
+  height: var(--lsm-height);
+}
+
+/* The button fills the row so a thin bar still has a generous touch target. */
+.lsm-bar {
+  --tone: var(--color-ink-3);
+  --fill: var(--color-ink-7);
+  position: relative;
+  display: grid;
+  align-items: center;
+  height: 100%;
+  min-width: 0;
+  flex-basis: 0;
+  color: var(--tone);
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.lsm-track .lsm-bar {
+  position: absolute;
+  top: 0;
+}
+
+.lsm-l0 {
+  --tone: var(--color-accent-high);
+  --fill: var(--color-accent-low);
+}
+
+.lsm-bar::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  margin: auto;
+  height: var(--lsm-height);
+  background: var(--fill);
+  border-radius: 4px;
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 20%, transparent);
+}
+
+/* Let the guides cross each bar without striking through the file ID. */
+.lsm-caption {
+  container-type: inline-size;
+  position: relative;
+  z-index: 3;
+  font: 600 11px/1 var(--font-mono);
+  white-space: nowrap;
+}
+
+.lsm-sizes .lsm-bar::before {
+  margin-inline: min(4%, 1px);
+}
+
+.lsm-bar.is-active {
+  --fill: var(--tone);
+  z-index: 4;
+  color: var(--color-surface-1);
+}
+
+.lsm-bar.is-active.lsm-l0 {
+  --fill: color-mix(in srgb, var(--color-accent) 70%, var(--color-accent-high));
+}
+
+.lsm-bar.is-active::before {
+  box-shadow: 0 0 0 1px var(--color-surface-1), 0 0 0 2px var(--fill);
+}
+
+.lsm-bar:focus-visible {
+  z-index: 5;
+  outline: 2px solid var(--color-ink-1);
+  outline-offset: 1px;
+}
+
+/* Show as much of the file ID as fits in this particular bar. */
+.lsm-caption > span {
+  background: var(--fill);
+}
+
+@container (width < 60px) {
+  .lsm-long { display: none; }
+}
+@container (width < 28px) {
+  .lsm-short { display: none; }
+  .lsm-caption > span { font-size: 10px; }
+}
+@container (width < 16px) {
+  .lsm-caption > span { display: none; }
+}

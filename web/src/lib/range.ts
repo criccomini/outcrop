@@ -1,6 +1,11 @@
-import type { SstViewDto } from '../api/types'
-import { keyText } from '../components/KeyDisplay'
-import { formatBytes } from './format'
+import type { KeyDto, SstViewDto } from '../api/types'
+import { formatBytes } from './format.ts'
+
+export function keyText(k: KeyDto | undefined): string {
+  if (!k) return '—'
+  if (k.utf8 !== undefined) return k.utf8
+  return k.hex.length > 0 ? `0x${k.hex}` : '(empty)'
+}
 
 /** Intersect the inclusive physical key span with the view, as in src/summary.rs. */
 export function effectiveBounds(sst: SstViewDto) {
