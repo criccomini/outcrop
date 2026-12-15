@@ -86,9 +86,23 @@ impl Registry {
         self.snapshot.lock().unwrap().latest.clone()
     }
 
-    /// A manual rescan may bypass the normal TTL. Concurrent requests join
-    /// any walk already in progress, and repeated clicks share its result.
+    /// Serve the cached discovery result when available, starting a single
+    /// background refresh if its TTL has expired. Blocks only on the initial
+    /// walk (no cached result yet) or when `force` is true. Manual rescans
+    /// join any walk already in progress and share a cooldown.
     pub async fn scan(self: &Arc<Self>, force: bool) -> ScanResult {
+        if !force {
+            if let Some(scan) = self.latest() {
+                if scan.fetched_at.elapsed() >= self.scan_ttl {
+                    self.maybe_refresh_in_background();
+                }
+                return scan;
+            }
+        }
+        self.await_scan(force).await
+    }
+
+    async fn await_scan(self: &Arc<Self>, force: bool) -> ScanResult {
         let requested = Instant::now();
         if !force {
             if let Some(scan) = self
@@ -101,6 +115,7 @@ impl Registry {
         let guard = self.walking.clone().lock_owned().await;
         if let Some(scan) = self.latest() {
             if scan.fetched_at >= requested
+                || (!force && scan.fetched_at.elapsed() < self.scan_ttl)
                 || (force && scan.forced && scan.fetched_at.elapsed() < RESCAN_COOLDOWN)
             {
                 return scan;
@@ -109,6 +124,17 @@ impl Registry {
         self.start_scan(guard, force)
             .await
             .expect("discovery task failed")
+    }
+
+    fn maybe_refresh_in_background(self: &Arc<Self>) {
+        if let Ok(guard) = self.walking.clone().try_lock_owned() {
+            if self
+                .latest()
+                .is_some_and(|s| s.fetched_at.elapsed() >= self.scan_ttl)
+            {
+                self.start_scan(guard, false);
+            }
+        }
     }
 
     /// A dropped HTTP request must not cancel the walk and let the next
@@ -198,17 +224,10 @@ impl Registry {
     /// after expiry. For an unknown ID, await a due scan before returning 404.
     pub async fn resolve(self: &Arc<Self>, id: &str) -> Result<Arc<AppState>, ApiError> {
         if let Some(state) = self.state_for(id) {
-            if let Ok(guard) = self.walking.clone().try_lock_owned() {
-                if self
-                    .latest()
-                    .is_some_and(|s| s.fetched_at.elapsed() >= self.scan_ttl)
-                {
-                    self.start_scan(guard, false);
-                }
-            }
+            self.maybe_refresh_in_background();
             return Ok(state);
         }
-        self.scan(false).await;
+        self.await_scan(false).await;
         self.state_for(id)
             .ok_or_else(|| ApiError::NotFound(format!("no such database: {id}")))
     }
@@ -379,8 +398,9 @@ mod tests {
         elapse(&registry, registry.scan_ttl);
         store.delete(&Path::from(DEMO_MANIFEST)).await.unwrap();
 
-        // The first request starts discovery. It and subsequent requests
-        // must still see the previous snapshot while the LIST is blocked.
+        // The first request starts discovery. It, subsequent resolves, and
+        // non-forced scans (/api/dbs, /metrics) must all see the previous
+        // snapshot immediately while the LIST is blocked.
         for _ in 0..2 {
             let db = timeout(Duration::from_secs(1), registry.resolve("mem:demo"))
                 .await
@@ -388,6 +408,10 @@ mod tests {
                 .unwrap();
             assert!(Arc::ptr_eq(&db, &cached));
         }
+        let cached_listing = timeout(Duration::from_secs(1), registry.scan(false))
+            .await
+            .unwrap();
+        assert_eq!(cached_listing.listing.dbs.len(), 1);
         timeout(Duration::from_secs(1), store.started.notified())
             .await
             .unwrap();
@@ -399,6 +423,41 @@ mod tests {
         store.resume.notify_one();
         assert!(manual.await.listing.dbs.is_empty());
         assert!(registry.state_for("mem:demo").is_none());
+        assert_eq!(store.walks.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn non_forced_scan_triggers_background_refresh_and_unknown_resolve_awaits_it() {
+        let store = Arc::new(FlakyStore::default());
+        store
+            .put(&Path::from(DEMO_MANIFEST), "x".into())
+            .await
+            .unwrap();
+        let registry = registry_over(store.clone());
+        let first = registry.scan(false).await;
+        assert_eq!(first.listing.dbs.len(), 1);
+
+        let added = "demo2/manifest/00000000000000000001.manifest";
+        store.put(&Path::from(added), "x".into()).await.unwrap();
+        store.hold.store(true, Ordering::Relaxed);
+        elapse(&registry, registry.scan_ttl);
+
+        // Non-forced scan serves stale-while-revalidate immediately.
+        let stale = timeout(Duration::from_secs(1), registry.scan(false))
+            .await
+            .unwrap();
+        assert_eq!(stale.listing.dbs.len(), 1);
+        timeout(Duration::from_secs(1), store.started.notified())
+            .await
+            .unwrap();
+
+        // Resolving an unknown DB waits for the in-flight scan and finds it.
+        let mut lookup = Box::pin(registry.resolve("mem:demo2"));
+        assert!(futures::poll!(&mut lookup).is_pending());
+        store.hold.store(false, Ordering::Relaxed);
+        store.resume.notify_one();
+        assert!(lookup.await.is_ok());
+        assert_eq!(registry.scan(false).await.listing.dbs.len(), 2);
         assert_eq!(store.walks.load(Ordering::Relaxed), 2);
     }
 

@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use axum::Json;
 use chrono::{DateTime, Utc};
@@ -115,21 +115,23 @@ pub async fn garbage(DbState(state): DbState) -> Result<Json<GarbageDto>, ApiErr
     }
 
     let mut pinned = Vec::with_capacity(pinned_ids.len());
-    let mut dangling_checkpoint_count = 0;
     for id in pinned_ids {
         // An immutable manifest can outlive the object in the LRU.
         if manifest_listing
             .binary_search_by_key(&id, |e| e.id)
             .is_err()
         {
-            dangling_checkpoint_count += 1;
             continue;
         }
-        match state.manifest_by_id(id).await? {
-            Some(pm) => pinned.push(manifest_refs(&pm)),
-            None => dangling_checkpoint_count += 1,
+        if let Some(pm) = state.manifest_by_id(id).await? {
+            pinned.push(manifest_refs(&pm));
         }
     }
+    let available: HashSet<u64> = pinned.iter().map(|r| r.id).collect();
+    let dangling_checkpoint_count = pinned_checkpoints
+        .iter()
+        .filter(|cp| cp.manifest_id < m.id() && !available.contains(&cp.manifest_id))
+        .count();
 
     let gc_cutoff = gc_cutoff(&state, &m).await?;
     let compacted_listing = state.compacted_entries_for(Some(&m)).await?;
@@ -171,9 +173,14 @@ mod tests {
             .create_detached_checkpoint(&Default::default())
             .await
             .unwrap();
+        // A second checkpoint targeting the same manifest must also count as
+        // dangling once that manifest disappears.
         state
             .admin
-            .create_detached_checkpoint(&Default::default())
+            .create_detached_checkpoint(&slatedb::config::CheckpointOptions {
+                source: Some(cp.id),
+                ..Default::default()
+            })
             .await
             .unwrap();
         let before = garbage(DbState(state.clone())).await.unwrap().0;
@@ -186,10 +193,14 @@ mod tests {
             .await
             .unwrap();
         let after = garbage(DbState(state)).await.unwrap().0;
-        assert_eq!(after.dangling_checkpoint_count, 1);
-        assert!(after
-            .pinners
-            .iter()
-            .any(|p| p.manifest_id == cp.manifest_id && !p.manifest_available));
+        assert_eq!(after.dangling_checkpoint_count, 2);
+        assert_eq!(
+            after
+                .pinners
+                .iter()
+                .filter(|p| p.manifest_id == cp.manifest_id && !p.manifest_available)
+                .count(),
+            2
+        );
     }
 }

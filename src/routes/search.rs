@@ -12,7 +12,10 @@ use crate::dto::{
 };
 use crate::error::ApiError;
 use crate::registry::Registry;
-use crate::routes::{ssts::sst_owner, DbPathParam, DbState};
+use crate::routes::{
+    ssts::{sst_owner, SstOwner},
+    DbPathParam, DbState,
+};
 
 /// Newest manifests scanned per search; each cold manifest is one GET
 /// (warmed via the immutable LRU afterwards).
@@ -107,7 +110,7 @@ pub async fn search(
     if let Some(ulid) = ulid {
         // One HEAD on the physical owner avoids listing its whole compacted/
         // directory and sees late uploads even before the next sweep.
-        if let Some(owner) = sst_owner(&registry, &db, state.clone(), ulid).await? {
+        if let SstOwner::Found(owner) = sst_owner(&registry, &db, state.clone(), ulid).await? {
             out.sst_object = owner
                 .compacted_metadata(ulid)
                 .await?
@@ -309,7 +312,12 @@ mod tests {
                 assert!(!detail.index.blocks.is_empty());
             } else {
                 assert!(result.sst_object.is_none());
-                assert!(matches!(detail, Err(ApiError::NotFound(_))));
+                match detail {
+                    Err(ApiError::NotFound(msg)) => {
+                        assert!(msg.contains("outside the configured scan scope"), "{msg}");
+                    }
+                    other => panic!("expected out-of-scope 404, got {other:?}"),
+                }
             }
         }
     }

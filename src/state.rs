@@ -53,6 +53,10 @@ const FULL_SWEEP_FACTOR: u32 = 20;
 const COMPACTED_OVERLAP_MS: u64 = 60_000;
 const COMPACTED_OVERLAP_KEYS: usize = 1_000;
 const MAX_GAP_PROBES: usize = 16;
+/// Upper bound on existing snapshot entries a widened incremental LIST may
+/// re-scan for a batch of late uploads. Larger ancient gaps kick a background
+/// full sweep instead of holding the cache lock across a full directory LIST.
+const MAX_WIDENED_LIST_KEYS: usize = 2_000;
 
 /// Incrementally maintained listing of `compacted/` — the one directory
 /// that grows with DB size, so full LISTs of it must not happen per poll.
@@ -122,6 +126,14 @@ impl Snapshot<Ulid> {
                 None => start,
             },
         )
+    }
+
+    /// Lowest ULID within `MAX_WIDENED_LIST_KEYS` existing entries before
+    /// `start`. Returns `None` when fewer than that many entries precede
+    /// `start`, meaning widening back to any older ULID stays bounded.
+    fn widen_floor(&self, start: Ulid) -> Option<Ulid> {
+        let before = self.entries.partition_point(|e| e.id < start);
+        (before > MAX_WIDENED_LIST_KEYS).then(|| self.entries[before - MAX_WIDENED_LIST_KEYS].id)
     }
 
     fn missing_local(&self, manifest: &VersionedManifest) -> HashSet<Ulid> {
@@ -413,49 +425,72 @@ impl AppState {
     }
 
     pub async fn manifest_entries(&self) -> Result<Arc<Vec<ObjectEntry<u64>>>, ApiError> {
-        self.manifest_entries_since(None).await
+        self.manifest_entries_matching(|_| true).await
     }
 
     /// Checkpoint availability must be evaluated against a listing that
     /// includes the manifest describing the checkpoints. Either cache can
-    /// refresh first. If the LIST is ahead, use its newest immutable version.
+    /// refresh first. If the LIST is ahead, use its newest immutable version;
+    /// if that version was already GC'd or the cached manifest predates a
+    /// reset, re-read both fresh once.
     pub async fn manifest_snapshot(
         &self,
     ) -> Result<(Arc<VersionedManifest>, Arc<Vec<ObjectEntry<u64>>>), ApiError> {
-        let m = self.require_manifest(None).await?;
-        let entries = self.manifest_entries_since(Some(m.id())).await?;
-        let manifest = match entries.last() {
-            Some(last) if last.id == m.id() => m,
-            Some(last) if last.id > m.id() => self.require_manifest(Some(last.id)).await?,
-            _ => {
-                return Err(ApiError::Internal(
-                    "manifest listing is behind the latest manifest".into(),
-                ))
+        let mut m = self.require_manifest(None).await?;
+        let mut entries = self
+            .manifest_entries_matching(|s| s.entries.last().is_some_and(|e| e.id >= m.id()))
+            .await?;
+        for attempt in 0..2 {
+            match entries.last() {
+                Some(last) if last.id == m.id() => return Ok((m, entries)),
+                Some(last) if last.id > m.id() => {
+                    if let Some(newer) = self.manifest_by_id(last.id).await? {
+                        return Ok((newer, entries));
+                    }
+                    if attempt == 1 {
+                        return Err(ApiError::NotFound(format!(
+                            "manifest {} not found",
+                            last.id
+                        )));
+                    }
+                }
+                None => {
+                    return Err(ApiError::NotFound(format!(
+                        "no manifest found at '{}'",
+                        self.db_path
+                    )));
+                }
+                Some(_) if attempt == 1 => {
+                    return Err(ApiError::Internal(
+                        "manifest listing is behind the latest manifest".into(),
+                    ));
+                }
+                Some(_) => {}
             }
-        };
-        Ok((manifest, entries))
+            m = self.read_latest_manifest(true).await?.ok_or_else(|| {
+                ApiError::NotFound(format!("no manifest found at '{}'", self.db_path))
+            })?;
+            entries = self.manifest_entries_matching(|_| false).await?;
+        }
+        unreachable!("loop returns on attempt == 1")
     }
 
-    async fn manifest_entries_since(
+    async fn manifest_entries_matching(
         &self,
-        min_id: Option<u64>,
+        accepts: impl FnOnce(&Snapshot<u64>) -> bool,
     ) -> Result<Arc<Vec<ObjectEntry<u64>>>, ApiError> {
         let listing = self
             .manifest_listing
-            .get_matching(
-                |s| min_id.is_none_or(|id| s.entries.last().is_some_and(|e| e.id >= id)),
-                |prev| async move {
-                    let next =
-                        Snapshot::new(self.list_entries("manifest", ".manifest", None).await?);
-                    if let Some(prev) = prev {
-                        self.observe(GcKind::Manifest, &prev, &next, |r, id| {
-                            id == r.manifest_id || r.checkpoint_manifests.contains(&id)
-                        })
-                        .await;
-                    }
-                    Ok::<_, ApiError>(next)
-                },
-            )
+            .get_matching(accepts, |prev| async move {
+                let next = Snapshot::new(self.list_entries("manifest", ".manifest", None).await?);
+                if let Some(prev) = prev {
+                    self.observe(GcKind::Manifest, &prev, &next, |r, id| {
+                        id == r.manifest_id || r.checkpoint_manifests.contains(&id)
+                    })
+                    .await;
+                }
+                Ok::<_, ApiError>(next)
+            })
             .await?;
         Ok(listing.entries.clone())
     }
@@ -480,40 +515,65 @@ impl AppState {
         Ok(listing.entries.clone())
     }
 
-    fn replace_compacted(inner: &mut CompactedInner, snapshot: Snapshot<Ulid>, duration: Duration) {
+    fn replace_compacted(
+        inner: &mut CompactedInner,
+        snapshot: Snapshot<Ulid>,
+        duration: Duration,
+        mut unresolved: HashSet<Ulid>,
+    ) {
+        unresolved.retain(|id| snapshot.entries.binary_search_by_key(id, |e| e.id).is_err());
         inner.snapshot = snapshot;
         inner.checked_manifest = None;
-        inner.unresolved.clear();
+        inner.unresolved = unresolved;
         inner.full_dur = duration;
         inner.full_at = Some(Instant::now());
         inner.fetched_at = inner.full_at;
     }
 
     /// Probe isolated older files directly so one missing SST can't force
-    /// an unbounded scan. For a large batch of late uploads, widen a single
-    /// LIST. Both parts are sorted and their ranges don't overlap.
+    /// an unbounded scan. For a recent batch of late uploads (within
+    /// `widen_floor`), widen a single bounded LIST. Larger ancient gaps
+    /// probe a bounded prefix and request a background full sweep instead.
+    /// Both parts are sorted and their ranges don't overlap.
     async fn compacted_additions(
         &self,
         mut start: Ulid,
+        widen_floor: Option<Ulid>,
         mut missing: Vec<Ulid>,
-    ) -> Result<Vec<CompactedEntry>, ApiError> {
+    ) -> Result<(Vec<CompactedEntry>, bool), ApiError> {
         missing.retain(|id| *id < start);
         missing.sort_unstable();
-        let mut additions = Vec::new();
-        if missing.len() > MAX_GAP_PROBES {
-            start = missing[0];
+        let mut probe_ids = Vec::new();
+        let mut needs_full_sweep = false;
+        if missing.len() <= MAX_GAP_PROBES {
+            probe_ids = missing;
         } else {
-            let mut probes = stream::iter(missing)
-                .map(|id| async move { (id, self.compacted_metadata(id).await) })
-                .buffered(4);
-            while let Some((id, meta)) = probes.next().await {
-                if let Some(meta) = meta? {
-                    additions.push(CompactedEntry {
-                        id,
-                        size_bytes: meta.size,
-                        last_modified: meta.last_modified,
-                    });
-                }
+            let split = widen_floor.map_or(0, |floor| missing.partition_point(|id| *id < floor));
+            let (ancient, recent) = missing.split_at(split);
+            if recent.len() > MAX_GAP_PROBES {
+                start = recent[0];
+            } else {
+                probe_ids.extend_from_slice(recent);
+            }
+            if ancient.len() > MAX_GAP_PROBES {
+                needs_full_sweep = true;
+                probe_ids.extend_from_slice(&ancient[..MAX_GAP_PROBES]);
+            } else {
+                probe_ids.extend_from_slice(ancient);
+            }
+            probe_ids.sort_unstable();
+        }
+        let mut additions = Vec::new();
+        let mut probes = stream::iter(probe_ids)
+            .map(|id| async move { (id, self.compacted_metadata(id).await) })
+            .buffered(4);
+        while let Some((id, meta)) = probes.next().await {
+            if let Some(meta) = meta? {
+                additions.push(CompactedEntry {
+                    id,
+                    size_bytes: meta.size,
+                    last_modified: meta.last_modified,
+                });
             }
         }
         // The offset is exclusive. Omit ".sst" to include the lower bound.
@@ -526,7 +586,7 @@ impl AppState {
             self.list_entries("compacted", ".sst", Some(&offset))
                 .await?,
         );
-        Ok(additions)
+        Ok((additions, needs_full_sweep))
     }
 
     /// Listing of compacted SSTs, ascending by ULID, served from the
@@ -553,20 +613,33 @@ impl AppState {
             .flat_map(|ids| ids.difference(&inner.unresolved))
             .copied()
             .collect();
+        let mut needs_full_sweep = false;
         if !missing.is_empty()
             || inner
                 .fetched_at
                 .is_none_or(|at| at.elapsed() >= self.compacted.ttl)
         {
             if let Some(start) = inner.snapshot.incremental_start() {
-                let new = self.compacted_additions(start, missing).await?;
+                let widen_floor = inner.snapshot.widen_floor(start);
+                let (new, sweep) = self
+                    .compacted_additions(start, widen_floor, missing)
+                    .await?;
+                needs_full_sweep = sweep;
                 inner.snapshot.add(new);
                 inner.fetched_at = Some(Instant::now());
             } else {
                 // Initial fetch or an empty snapshot: no offset, so this is a full sweep.
                 let started = Instant::now();
                 let entries = self.list_entries("compacted", ".sst", None).await?;
-                Self::replace_compacted(&mut inner, Snapshot::new(entries), started.elapsed());
+                Self::replace_compacted(
+                    &mut inner,
+                    Snapshot::new(entries),
+                    started.elapsed(),
+                    HashSet::new(),
+                );
+                if let Some(m) = manifest {
+                    inner.unresolved = inner.snapshot.missing_local(m);
+                }
             }
         }
         if let Some(mut gaps) = gaps {
@@ -584,20 +657,27 @@ impl AppState {
         }
         // Kick a background reconciling sweep when one is due; requests
         // keep serving the snapshot while it pages through the store.
-        let interval = self
-            .compacted
-            .full_floor
-            .max(inner.full_dur * self.compacted.full_factor);
-        if !inner.sweeping && inner.full_at.is_some_and(|at| at.elapsed() >= interval) {
+        let duty_cooldown = inner.full_dur.saturating_mul(self.compacted.full_factor);
+        let interval = self.compacted.full_floor.max(duty_cooldown);
+        let sweep_due = inner.full_at.is_some_and(|at| {
+            at.elapsed()
+                >= if needs_full_sweep {
+                    duty_cooldown
+                } else {
+                    interval
+                }
+        });
+        if !inner.sweeping && sweep_due {
             inner.sweeping = true;
             let state = self.clone();
             let before = inner.snapshot.clone();
-            tokio::spawn(async move { state.full_sweep(before).await });
+            let unresolved = inner.unresolved.clone();
+            tokio::spawn(async move { state.full_sweep(before, unresolved).await });
         }
         Ok(inner.snapshot.entries.clone())
     }
 
-    async fn full_sweep(self: Arc<Self>, before: Snapshot<Ulid>) {
+    async fn full_sweep(self: Arc<Self>, before: Snapshot<Ulid>, unresolved: HashSet<Ulid>) {
         let started = Instant::now();
         let result = self.list_entries("compacted", ".sst", None).await;
         let dur = started.elapsed();
@@ -619,7 +699,7 @@ impl AppState {
                             .collect(),
                     );
                 }
-                Self::replace_compacted(&mut inner, after, dur);
+                Self::replace_compacted(&mut inner, after, dur, unresolved);
                 inner.sweeping = false;
             }
             Err(e) => {
@@ -1033,14 +1113,100 @@ mod tests {
         for id in [late, unrelated, start] {
             put_sst(store.as_ref(), id).await;
         }
-        let entries = state
-            .compacted_additions(start, vec![late, missing, start])
+        let (entries, sweep) = state
+            .compacted_additions(start, None, vec![late, missing, start])
             .await
             .unwrap();
+        assert!(!sweep);
         assert_eq!(
             entries.iter().map(|e| e.id).collect::<Vec<_>>(),
             [late, start]
         );
+    }
+
+    #[tokio::test]
+    async fn large_ancient_gaps_stay_bounded_and_request_a_background_sweep() {
+        let store = Arc::new(InMemory::new());
+        let state = state_with(store.clone(), CompactedCache::new(Duration::ZERO));
+        let floor = ulid_at(100_000, 0);
+        let start = ulid_at(200_000, 0);
+        let unrelated_middle = ulid_at(50_000, 0);
+        let ancient: Vec<Ulid> = (0..MAX_GAP_PROBES + 4)
+            .map(|i| ulid_at(10 + i as u64, 0))
+            .collect();
+        for &id in [&unrelated_middle, &start].into_iter().chain(&ancient) {
+            put_sst(store.as_ref(), id).await;
+        }
+        let (entries, sweep) = state
+            .compacted_additions(start, Some(floor), ancient.clone())
+            .await
+            .unwrap();
+        assert!(sweep);
+        let ids: Vec<_> = entries.iter().map(|e| e.id).collect();
+        // Must NOT widen the synchronous LIST across unrelated_middle; only the
+        // bounded probe prefix plus the normal offset LIST are returned.
+        assert!(!ids.contains(&unrelated_middle));
+        assert_eq!(&ids[..MAX_GAP_PROBES], &ancient[..MAX_GAP_PROBES]);
+        assert_eq!(ids.last(), Some(&start));
+    }
+
+    #[tokio::test]
+    async fn manifest_snapshot_recovers_when_cached_listing_tail_is_gced_or_db_is_wiped() {
+        let store = Arc::new(InMemory::new());
+        let db = slatedb::Db::open("db", store.clone()).await.unwrap();
+        db.close().await.unwrap();
+        let state = AppState::new(
+            "db".into(),
+            "memory".into(),
+            store.clone(),
+            Duration::from_secs(3600),
+        );
+        // Cache an older latest manifest, then create two newer ones and
+        // cache the listing after the first.
+        let old = state.require_manifest(None).await.unwrap();
+        let cp1 = state
+            .admin
+            .create_detached_checkpoint(&Default::default())
+            .await
+            .unwrap();
+        let listed = state.manifest_entries().await.unwrap();
+        assert_eq!(listed.last().unwrap().id, cp1.manifest_id);
+        let cp2 = state
+            .admin
+            .create_detached_checkpoint(&Default::default())
+            .await
+            .unwrap();
+        // Delete the cached listing's newest manifest (cp1) while old is still
+        // cached in latest_manifest.
+        store
+            .delete(&Path::from(format!(
+                "db/manifest/{:020}.manifest",
+                cp1.manifest_id
+            )))
+            .await
+            .unwrap();
+        assert!(cp1.manifest_id > old.id());
+        let (manifest, entries) = state.manifest_snapshot().await.unwrap();
+        assert_eq!(manifest.id(), cp2.manifest_id);
+        assert_eq!(entries.last().unwrap().id, cp2.manifest_id);
+
+        // Now wipe every manifest while latest_manifest is still cached.
+        for entry in entries.iter() {
+            store
+                .delete(&Path::from(format!(
+                    "db/manifest/{:020}.manifest",
+                    entry.id
+                )))
+                .await
+                .unwrap();
+        }
+        // Force listing refresh via a newer manifest id mismatch (or expired listing).
+        let mut wiped = state;
+        wiped.manifest_listing = TtlCache::new(Duration::ZERO);
+        assert!(matches!(
+            wiped.manifest_snapshot().await,
+            Err(ApiError::NotFound(_))
+        ));
     }
 
     #[tokio::test]
@@ -1098,7 +1264,7 @@ mod tests {
                 last_modified: DateTime::UNIX_EPOCH,
             }]);
         delete_sst(store.as_ref(), old).await;
-        state.clone().full_sweep(before).await;
+        state.clone().full_sweep(before, HashSet::new()).await;
         let result = state.compacted_entries().await.unwrap();
         assert_eq!(result.iter().map(|e| e.id).collect::<Vec<_>>(), [late]);
         let obs = state.gc_observer.lock().unwrap();
@@ -1106,6 +1272,32 @@ mod tests {
             obs.events().map(|e| &e.id).collect::<Vec<_>>(),
             [&old.to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn full_sweep_retains_still_absent_unresolved_ids_and_clears_found_ones() {
+        let store = Arc::new(InMemory::new());
+        let state = state_with(
+            store.clone(),
+            CompactedCache::new(Duration::from_secs(3600)),
+        );
+        let found = ulid_at(1_000, 1);
+        let absent = ulid_at(1_000, 2);
+        put_sst(store.as_ref(), found).await;
+        let before = Snapshot::default();
+        let unresolved = HashSet::from([found, absent]);
+        state.clone().full_sweep(before, unresolved).await;
+        let inner = state.compacted.inner.lock().await;
+        assert_eq!(
+            inner
+                .snapshot
+                .entries
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>(),
+            [found]
+        );
+        assert_eq!(inner.unresolved, HashSet::from([absent]));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

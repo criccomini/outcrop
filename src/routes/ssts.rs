@@ -23,6 +23,11 @@ pub struct SstParams {
     block_limit: Option<usize>,
 }
 
+pub(super) enum SstOwner {
+    Found(Arc<AppState>),
+    OutOfScope,
+}
+
 /// A shallow clone keeps inherited files in their original DBs. Only
 /// follow a manifest's reference to a DB discovered in the same store,
 /// so a clone cannot extend the dashboard's configured scope.
@@ -31,19 +36,25 @@ pub(super) async fn sst_owner(
     db: &str,
     state: Arc<AppState>,
     ulid: Ulid,
-) -> Result<Option<Arc<AppState>>, ApiError> {
+) -> Result<SstOwner, ApiError> {
     if let Some(manifest) = state.latest_manifest().await? {
         if let Some(parent) = manifest
             .external_dbs()
             .iter()
             .find(|ext| ext.sst_ids.iter().any(|id| id.value() == ulid))
         {
-            return Ok(db
-                .split_once(':')
-                .and_then(|(store, _)| registry.state_for(&format!("{store}:{}", parent.path))));
+            return Ok(
+                match db
+                    .split_once(':')
+                    .and_then(|(store, _)| registry.state_for(&format!("{store}:{}", parent.path)))
+                {
+                    Some(owner) => SstOwner::Found(owner),
+                    None => SstOwner::OutOfScope,
+                },
+            );
         }
     }
-    Ok(Some(state))
+    Ok(SstOwner::Found(state))
 }
 
 #[utoipa::path(get, path = "/api/dbs/{db}/ssts/{ulid}", operation_id = "get_sst", tag = "ssts", params(crate::routes::DbPathParam, ("ulid" = String, Path, description = "Compacted SST ULID"), SstParams), responses(
@@ -63,10 +74,14 @@ pub async fn get_one(
         .min(MAX_INDEX_BLOCKS);
     let ulid = Ulid::from_string(&ulid_str)
         .map_err(|_| ApiError::BadRequest(format!("invalid SST ULID '{ulid_str}'")))?;
-    let missing = || ApiError::NotFound(format!("SST {ulid} could not be opened (possibly GC'd)"));
-    let state = sst_owner(&registry, &db, state, ulid)
-        .await?
-        .ok_or_else(missing)?;
+    let state = match sst_owner(&registry, &db, state, ulid).await? {
+        SstOwner::Found(owner) => owner,
+        SstOwner::OutOfScope => {
+            return Err(ApiError::NotFound(format!(
+                "SST {ulid} belongs to a parent database outside the configured scan scope"
+            )));
+        }
+    };
 
     if let Some(detail) = state.sst_details.get(&ulid) {
         return Ok(Json(apply_block_limit(detail, limit)));
@@ -76,7 +91,7 @@ pub async fn get_one(
         // The underlying error embeds object-store details (e.g. local
         // filesystem paths); log it server-side, don't return it.
         tracing::debug!("opening SST {ulid}: {e}");
-        missing()
+        ApiError::NotFound(format!("SST {ulid} could not be opened (possibly GC'd)"))
     })?;
 
     let meta = file.metadata().await.map_err(ApiError::from)?;
