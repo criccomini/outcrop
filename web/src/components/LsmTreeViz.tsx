@@ -3,7 +3,6 @@ import type { LsmSummaryDto } from '../api/types'
 import { formatBytes } from '../lib/format'
 import { layoutLevels, type RangeBar, type SstLayout } from '../lib/lsm'
 import { keyText, sstTitle } from '../lib/range'
-import { HelpTip } from './HelpTip'
 import { BucketSlice, CoverageStrip } from './LsmHistogram'
 import { Panel } from './Panel'
 import { SstTooltip, type SstAnchor } from './SstTooltip'
@@ -51,15 +50,7 @@ export function LsmTreeViz({ summary, selected, onSelect }: TreeProps) {
   return (
     <div className="lsm-charts isolate space-y-4">
       <Panel>
-        <div className="flex items-center justify-between">
-          <h3 className="text-lg sm:text-xl">Key-range coverage</h3>
-          <HelpTip>
-            Keys are spaced by rank. Overlapping ranges occupy separate rows.
-            A read may need to check several SSTs at the same position.
-            Large levels show a histogram. Darker buckets have more overlapping
-            SSTs. Select a bucket to list them.
-          </HelpTip>
-        </div>
+        <h3 className="text-lg sm:text-xl">Key-range coverage</h3>
         {active ? (
           <p className="mt-1 text-xs text-ink-4">
             Hover to preview an SST. Click or tap a bar for file details.
@@ -76,13 +67,9 @@ export function LsmTreeViz({ summary, selected, onSelect }: TreeProps) {
       <Panel>
         <div className="mb-3 flex items-center justify-between gap-2">
           <h3 className="text-lg sm:text-xl">Levels by size</h3>
-          <span className="ml-auto hidden text-xs text-ink-4 sm:inline">
+          <span className="hidden text-xs text-ink-4 sm:inline">
             Bar width shows file size
           </span>
-          <HelpTip>
-            Each level is scaled to the largest level. Views of one SST share
-            its width equally. Select a bar to inspect the file.
-          </HelpTip>
         </div>
         <SizeView {...chart} />
       </Panel>
