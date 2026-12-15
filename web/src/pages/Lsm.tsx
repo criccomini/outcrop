@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useLsmSummary, useManifestIds } from '../api/client'
-import { LsmTreeViz } from '../components/LsmTreeViz'
+import { LsmTreeViz, type TreeView } from '../components/LsmTreeViz'
 import { QueryGate } from '../components/QueryGate'
 import { SstDetailDrawer } from '../components/SstDetailDrawer'
 import { ManifestTimeline } from '../components/ManifestTimeline'
@@ -11,6 +11,7 @@ import { formatBytes } from '../lib/format'
 
 export default function Lsm() {
   const [params, setParams] = useSearchParams()
+  const [view, setView] = useState<TreeView>('Keyspace')
   const rawId = params.get('manifest_id')
   const manifestId = rawId !== null ? Number(rawId) : undefined
   const rawSegment = params.get('segment')
@@ -116,6 +117,8 @@ export default function Lsm() {
             </section>
             <LsmTreeViz
               key={`${manifestId ?? 'live'}:${lsm.segment ?? 'root'}`}
+              view={view}
+              onViewChange={setView}
               summary={lsm}
               selected={selected}
               onSelect={setSelected}

@@ -5,10 +5,13 @@ import { layoutLevels, type RangeBar, type SstLayout } from '../lib/lsm'
 import { keyText, sstTitle } from '../lib/range'
 import { BucketSlice, CoverageStrip } from './LsmHistogram'
 import { Panel } from './Panel'
+import { SegmentedControl } from './SegmentedControl'
 import { SstTooltip, type SstAnchor } from './SstTooltip'
 import './LsmTreeViz.css'
 
 type Layout = ReturnType<typeof layoutLevels>
+const views = ['Keyspace', 'Size'] as const
+export type TreeView = typeof views[number]
 
 interface ChartProps {
   layout: Layout
@@ -24,7 +27,9 @@ interface TreeProps {
   onSelect: (ulid: string) => void
 }
 
-export function LsmTreeViz({ summary, selected, onSelect }: TreeProps) {
+export function LsmTreeViz({
+  summary, selected, onSelect, view, onViewChange,
+}: TreeProps & { view: TreeView; onViewChange: (view: TreeView) => void }) {
   const { levels, bucket_keys } = summary
   const layout = useMemo(() => layoutLevels(levels, bucket_keys), [levels, bucket_keys])
   const [previewId, setPreviewId] = useState<string | null>(null)
@@ -39,6 +44,14 @@ export function LsmTreeViz({ summary, selected, onSelect }: TreeProps) {
     ? files.find((f) => f.sst.ulid === selected)
     : undefined
   const active = drawerFile ?? preview ?? files.find((f) => f.bounds) ?? files[0]
+  const hints = {
+    Keyspace: active
+      ? 'Hover to preview an SST. Click or tap a bar for file details.'
+      : 'Keys are spaced by rank. Select a shaded bucket to list its SSTs.',
+    Size: active
+      ? 'Bar width shows file size.'
+      : 'Bar width shows level size. Switch to Keyspace to inspect SSTs.',
+  }
   const chart: ChartProps = {
     layout, active, onDismiss, onSelect,
     onPreview(id, target) {
@@ -48,30 +61,30 @@ export function LsmTreeViz({ summary, selected, onSelect }: TreeProps) {
   }
 
   return (
-    <div className="lsm-charts isolate space-y-4">
+    <div className="lsm-charts isolate">
       <Panel>
-        <h3 className="text-lg sm:text-xl">Key-range coverage</h3>
-        {active ? (
-          <p className="mt-1 text-xs text-ink-4">
-            Hover to preview an SST. Click or tap a bar for file details.
-          </p>
-        ) : levels.some((level) => level.sst_count > 0) && (
-          <p className="mt-1 text-xs text-ink-4">
-            Keys are spaced by rank. Select a shaded bucket to list its SSTs.
-          </p>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-lg sm:text-xl">SST layout</h3>
+          <SegmentedControl
+            label="SST view"
+            options={views}
+            value={view}
+            onChange={(value) => {
+              onDismiss()
+              onViewChange(value)
+            }}
+          />
+        </div>
+        {levels.some((level) => level.sst_count > 0) && (
+          <p className="mt-1 text-xs text-ink-4">{hints[view]}</p>
         )}
-        <div className="-mx-1 mt-4 max-h-[max(22rem,58dvh)] scroll-pt-8 overflow-y-auto px-1">
-          <KeyRangeView {...chart} summary={summary} selected={selected} />
+        <div key={view} className="-mx-1 mt-4 max-h-[max(22rem,58dvh)] scroll-pt-8 overflow-y-auto px-1">
+          {view === 'Keyspace' ? (
+            <KeyRangeView {...chart} summary={summary} selected={selected} />
+          ) : (
+            <SizeView {...chart} />
+          )}
         </div>
-      </Panel>
-      <Panel>
-        <div className="mb-3 flex items-center justify-between gap-2">
-          <h3 className="text-lg sm:text-xl">Levels by size</h3>
-          <span className="hidden text-xs text-ink-4 sm:inline">
-            Bar width shows file size
-          </span>
-        </div>
-        <SizeView {...chart} />
       </Panel>
       {anchor && preview && !selected && (
         <SstTooltip anchor={anchor} file={preview} onDismiss={onDismiss} />
@@ -152,7 +165,7 @@ function SizeView(chart: ChartProps) {
                   ))
                 ) : (
                   <div
-                    title={`${level.sst_count.toLocaleString()} SSTs · ${formatBytes(level.est_bytes)}\nSelect a key-range bucket to list SSTs`}
+                    title={`${level.sst_count.toLocaleString()} SSTs · ${formatBytes(level.est_bytes)}\nSwitch to Keyspace and select a bucket to list SSTs`}
                     className={`w-full self-center rounded-sm ${level.is_l0 ? 'bg-accent' : 'bg-ink-4'}`}
                   />
                 )}

@@ -7,6 +7,7 @@ import { formatDuration } from '../lib/format'
 import {
   layoutTimeline, manifestTimes, timelineWindow, type ManifestTime, type TimeRange,
 } from '../lib/timeline'
+import { SegmentedControl } from './SegmentedControl'
 
 const dateTime: Intl.DateTimeFormatOptions = {
   month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
@@ -99,18 +100,16 @@ export function ManifestTimeline({
         </div>
         {points.length > 1 && (
           <div className="flex items-center justify-between gap-4 max-sm:w-full">
-            <div role="group" aria-label="Visible time span" className="flex gap-px rounded-lg bg-surface-2 p-[3px]">
-              {ranges.map((value) => (
-                <button
-                  key={value}
-                  aria-pressed={range === value}
-                  onClick={() => { setRange(value); setPinnedEnd(undefined) }}
-                  className="h-7 min-w-10 cursor-pointer rounded-md px-2.5 text-xs font-medium text-ink-4 hover:text-ink-1 aria-pressed:bg-surface-1 aria-pressed:font-semibold aria-pressed:text-ink-1 aria-pressed:shadow-sm"
-                >
-                  {value === 'All' ? value : `${value}m`}
-                </button>
-              ))}
-            </div>
+            <SegmentedControl
+              label="Visible time span"
+              options={ranges}
+              value={range}
+              format={(value) => value === 'All' ? value : `${value}m`}
+              onChange={(value) => {
+                setRange(value)
+                setPinnedEnd(undefined)
+              }}
+            />
             <div className="flex divide-x divide-ink-7 overflow-hidden rounded-lg border border-ink-7">
               {([previous, next] as const).map((id, direction) => (
                 <button
