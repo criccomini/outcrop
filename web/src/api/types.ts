@@ -74,6 +74,18 @@ export interface components {
             subcompactions: components["schemas"]["SubcompactionDto"][];
             worker?: components["schemas"]["CompactionWorkerDto"];
         };
+        CompactionInputDto: {
+            /**
+             * Format: int64
+             * @description Estimated on-disk bytes of the distinct input SST files.
+             */
+            est_bytes: number;
+            /**
+             * Format: int64
+             * @description Retained manifest used to resolve the job's original sources.
+             */
+            manifest_id: number;
+        };
         CompactionWorkerDto: {
             /** Format: date-time */
             last_heartbeat?: string;
@@ -714,6 +726,7 @@ export type CheckpointChangeDto = components['schemas']['CheckpointChangeDto'];
 export type CheckpointDto = components['schemas']['CheckpointDto'];
 export type CheckpointStatusDto = components['schemas']['CheckpointStatusDto'];
 export type CompactionDto = components['schemas']['CompactionDto'];
+export type CompactionInputDto = components['schemas']['CompactionInputDto'];
 export type CompactionWorkerDto = components['schemas']['CompactionWorkerDto'];
 export type CompactorStateDto = components['schemas']['CompactorStateDto'];
 export type DbInfoDto = components['schemas']['DbInfoDto'];

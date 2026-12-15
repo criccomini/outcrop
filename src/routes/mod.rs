@@ -64,6 +64,7 @@ pub fn root_router(registry: Arc<Registry>) -> Router {
         .route("/compactor/state", get(compactions::state))
         .route("/compactions", get(compactions::list))
         .route("/compactions/{ulid}", get(compactions::get_one))
+        .route("/compactions/{ulid}/input", get(compactions::input))
         .route("/checkpoints", get(checkpoints::list))
         .route("/clones", get(checkpoints::clones))
         .route("/garbage", get(garbage::garbage))

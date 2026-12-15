@@ -147,6 +147,12 @@ Everything the UI shows comes from a JSON API you can use directly:
   returns up to 20 SSTs and 20 checkpoints. SST suffix matches come first.
   Use `manifest_id` for a historical tree and `segment` to prioritize a
   segment. Full IDs also support object, history and compaction lookups.
+- `GET /api/dbs/{db}/compactions/{ulid}/input?version=N` estimates the
+  on-disk size of a job's input SSTs. Pass the first retained compactions
+  version containing the job. Outcrop uses the submission timestamp when
+  available and falls back to the job ULID's creation time. It resolves
+  sources in the job's segment of the latest retained manifest at or before
+  that time, counting each physical file once. Missing sources return 404.
 - `GET /api/dbs/{db}/wal` returns up to `limit` files (default 200, maximum
   2,000), newest ID first. Pass `end` to start at or below a WAL ID.
   With `history=true`, a listing larger than the limit also includes a

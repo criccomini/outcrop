@@ -6,6 +6,7 @@ import type {
   ActivityDto,
   CheckpointStatusDto,
   CompactionDto,
+  CompactionInputDto,
   CompactorStateDto,
   DbsDto,
   ExternalDbDto,
@@ -287,6 +288,17 @@ export function useCompactions(limit = 20) {
     queryKey: [db, 'compactions', limit],
     queryFn: () => fetchJson(`${api(db)}/compactions?limit=${limit}`),
     meta: { live: true },
+  })
+}
+
+/** Resolve original source files only when inspecting one job. */
+export function useCompactionInput(ulid: string, version: number) {
+  const db = useDbId()
+  return useQuery<CompactionInputDto, ApiRequestError>({
+    queryKey: [db, 'compaction-input', ulid, version],
+    queryFn: () => fetchJson(`${api(db)}/compactions/${ulid}/input?version=${version}`),
+    staleTime: Infinity,
+    retry: false,
   })
 }
 

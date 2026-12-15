@@ -32,6 +32,7 @@ use utoipa::OpenApi;
         super::compactions::state,
         super::compactions::list,
         super::compactions::get_one,
+        super::compactions::input,
         super::checkpoints::list,
         super::checkpoints::clones,
         super::garbage::garbage,
@@ -109,6 +110,7 @@ mod tests {
             "/api/dbs/{db}/compactor/state",
             "/api/dbs/{db}/compactions",
             "/api/dbs/{db}/compactions/{ulid}",
+            "/api/dbs/{db}/compactions/{ulid}/input",
             "/api/dbs/{db}/checkpoints",
             "/api/dbs/{db}/clones",
             "/api/dbs/{db}/garbage",
@@ -132,6 +134,7 @@ mod tests {
             "ErrorDto",
             "KeyDto",
             "CompactionWorkerDto",
+            "CompactionInputDto",
             "SubcompactionDto",
             "WalSstDto",
         ] {

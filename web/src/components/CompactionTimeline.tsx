@@ -4,7 +4,7 @@ import {
   type JobBar, type JobHistory, type Phase, type WorkerRun,
 } from '../lib/compactionTimeline'
 import { formatBytes } from '../lib/format'
-import { jobOutputs } from './CompactionJobs'
+import { EstimatedInput, jobOutputs } from './CompactionJobs'
 import { SegmentedControl } from './SegmentedControl'
 
 const clock = new Intl.DateTimeFormat(undefined, {
@@ -207,10 +207,13 @@ function JobTooltip({ bar, button, center }: { bar: JobBar; button: HTMLButtonEl
           )
         })}
       </div>
-      {outputs.length > 0 && <div className="mt-1.5 flex justify-between border-t border-white/15 pt-1.5 text-ink-7">
-        <span>{job.output_ssts.length ? 'Estimated output' : 'Partial output'}</span>
-        {formatBytes(outputs.reduce((sum, o) => sum + o.est_bytes, 0))}
-      </div>}
+      <div className="mt-1.5 space-y-1 border-t border-white/15 pt-1.5 text-ink-7">
+        <div className="flex justify-between"><span>Estimated input</span><EstimatedInput row={row} /></div>
+        {outputs.length > 0 && <div className="flex justify-between">
+          <span>{job.output_ssts.length ? 'Estimated output' : 'Partial output'}</span>
+          {formatBytes(outputs.reduce((sum, o) => sum + o.est_bytes, 0))}
+        </div>}
+      </div>
     </div>
   )
 }

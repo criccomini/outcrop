@@ -4,7 +4,7 @@ import type { CompactionDto, VersionedCompactionsDto } from '../api/types'
 import { destination, inputs, preciseClock, type JobHistory } from '../lib/compactionTimeline'
 import { useDbPath } from '../lib/dbroute'
 import { formatBytes, formatTime } from '../lib/format'
-import { jobOutputs, outputsText } from './CompactionJobs'
+import { EstimatedInput, jobOutputs, outputsText } from './CompactionJobs'
 import { Drawer, Row } from './Details'
 import { StatusBadge } from './StatusBadge'
 
@@ -63,6 +63,9 @@ export function JobDrawer({ row, onClose }: { row: JobHistory; onClose: () => vo
         {created !== undefined && <time dateTime={new Date(created).toISOString()} title={new Date(created).toLocaleString()}>Started {preciseClock.format(created)}</time>}
       </div>
       <MergeDiagram job={job} />
+      <div className="mt-2 flex justify-between text-xs text-ink-4">
+        <span>Estimated input</span><EstimatedInput row={row} />
+      </div>
       <div className="mt-4 mb-1 flex items-baseline justify-between gap-2">
         <h4 className="text-sm font-semibold">Status history</h4>
         <Link className="text-xs text-ink-4 hover:text-accent-high" to={dbPath('/compactions/' + version)}>Last seen in <span className="font-mono">v{version}</span></Link>

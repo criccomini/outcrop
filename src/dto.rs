@@ -335,6 +335,14 @@ pub struct SourceDto {
 }
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
+pub struct CompactionInputDto {
+    /// Retained manifest used to resolve the job's original sources.
+    pub manifest_id: u64,
+    /// Estimated on-disk bytes of the distinct input SST files.
+    pub est_bytes: u64,
+}
+
+#[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct OutputSstDto {
     pub ulid: String,
     pub est_bytes: u64,
