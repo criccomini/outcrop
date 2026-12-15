@@ -5,6 +5,7 @@
 //! budget so a huge bucket can't turn discovery into a LIST storm.
 
 use std::collections::VecDeque;
+use std::time::Duration;
 
 use futures::{StreamExt, TryStreamExt};
 use slatedb::object_store::path::Path;
@@ -15,6 +16,8 @@ pub struct ScanLimits {
     pub max_depth: usize,
     /// Total prefixes visited per root before the walk stops with a warn.
     pub max_prefixes: usize,
+    /// Total time allowed for a single root, including manifest probes.
+    pub root_timeout: Duration,
 }
 
 impl Default for ScanLimits {
@@ -22,6 +25,7 @@ impl Default for ScanLimits {
         Self {
             max_depth: 4,
             max_prefixes: 2000,
+            root_timeout: Duration::from_secs(120),
         }
     }
 }
@@ -52,6 +56,14 @@ async fn is_db_root(store: &dyn ObjectStore, manifest_prefix: &Path) -> anyhow::
 
 /// DB root paths under `root`, breadth-first, sorted.
 pub async fn discover(
+    store: &dyn ObjectStore,
+    root: &str,
+    limits: &ScanLimits,
+) -> anyhow::Result<Vec<String>> {
+    tokio::time::timeout(limits.root_timeout, walk(store, root, limits)).await?
+}
+
+async fn walk(
     store: &dyn ObjectStore,
     root: &str,
     limits: &ScanLimits,
@@ -125,6 +137,7 @@ mod tests {
         ScanLimits {
             max_depth: depth,
             max_prefixes: prefixes,
+            ..ScanLimits::default()
         }
     }
 

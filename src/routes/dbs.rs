@@ -21,7 +21,8 @@ pub async fn health(State(registry): State<Arc<Registry>>) -> Json<HealthDto> {
 #[derive(Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct DbsParams {
-    /// Present (any value) to bypass the scan cache.
+    /// Request a fresh scan (any value). Concurrent requests share one walk.
+    /// Repeated manual scans reuse the result for 10 seconds.
     rescan: Option<String>,
 }
 

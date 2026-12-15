@@ -1,10 +1,12 @@
 //! Discovers databases across configured stores and lazily builds their cached state.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
+use futures::{stream, StreamExt};
+use tokio::sync::{Mutex as AsyncMutex, OwnedMutexGuard};
 
 use crate::config::Store;
 use crate::discovery::{discover, ScanLimits};
@@ -12,12 +14,16 @@ use crate::dto::{DbInfoDto, DbsDto};
 use crate::error::ApiError;
 use crate::state::AppState;
 
+const CONCURRENT_ROOTS: usize = 8;
+const RESCAN_COOLDOWN: Duration = Duration::from_secs(10);
+
 #[derive(Clone)]
 pub struct ScanResult {
     pub listing: Arc<DbsDto>,
     /// False when any root failed and had to reuse its last known DBs.
     pub complete: bool,
     fetched_at: Instant,
+    forced: bool,
 }
 
 /// Whether DB `path` lies under discovery root `root` (both
@@ -30,17 +36,24 @@ fn under_root(path: &str, root: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
+#[derive(Default)]
+struct Snapshot {
+    latest: Option<ScanResult>,
+    /// Every discovered ID has a slot. Its caches are allocated on first use.
+    dbs: HashMap<String, Option<Arc<AppState>>>,
+}
+
 pub struct Registry {
     stores: Vec<Store>,
     limits: ScanLimits,
     scan_ttl: Duration,
     /// TTL for each DB's mutable-state caches (AppState).
     cache_ttl: Duration,
-    /// Mutex held across the scan so concurrent callers share one walk,
-    /// mirroring `TtlCache`.
-    scan: tokio::sync::Mutex<Option<ScanResult>>,
-    /// Every discovered ID has a slot. Its caches are allocated on first use.
-    dbs: std::sync::Mutex<HashMap<String, Option<Arc<AppState>>>>,
+    /// Publish the listing and corresponding cache slots together. Readers
+    /// never wait on object storage while holding this lock.
+    snapshot: Mutex<Snapshot>,
+    /// Only discovery workers and callers needing fresh results take this lock.
+    walking: Arc<AsyncMutex<()>>,
 }
 
 impl Registry {
@@ -55,8 +68,8 @@ impl Registry {
             limits,
             scan_ttl,
             cache_ttl,
-            scan: tokio::sync::Mutex::new(None),
-            dbs: std::sync::Mutex::new(HashMap::new()),
+            snapshot: Mutex::default(),
+            walking: Arc::default(),
         }
     }
 
@@ -66,51 +79,91 @@ impl Registry {
 
     /// Latest scan without triggering one (for /api/health).
     pub fn peek_db_count(&self) -> Option<usize> {
-        self.scan
-            .try_lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|scan| scan.listing.dbs.len()))
+        self.latest().map(|scan| scan.listing.dbs.len())
     }
 
-    /// Discovers DBs across every store root, cached for `scan_ttl`. A
-    /// (store, root) whose walk fails is logged and keeps the previous
-    /// scan's DBs, so one bad store can't blank out the whole fleet and a
-    /// transient LIST error can't 404 a store's live DBs for a scan_ttl.
-    pub async fn scan(&self, force: bool) -> ScanResult {
-        let mut guard = self.scan.lock().await;
+    fn latest(&self) -> Option<ScanResult> {
+        self.snapshot.lock().unwrap().latest.clone()
+    }
+
+    /// A manual rescan may bypass the normal TTL. Concurrent requests join
+    /// any walk already in progress, and repeated clicks share its result.
+    pub async fn scan(self: &Arc<Self>, force: bool) -> ScanResult {
+        let requested = Instant::now();
         if !force {
-            if let Some(scan) = guard
-                .as_ref()
-                .filter(|scan| scan.fetched_at.elapsed() < self.scan_ttl)
+            if let Some(scan) = self
+                .latest()
+                .filter(|s| s.fetched_at.elapsed() < self.scan_ttl)
             {
-                return scan.clone();
+                return scan;
             }
         }
-        let prev = guard.as_ref().map_or(&[][..], |s| s.listing.dbs.as_slice());
+        let guard = self.walking.clone().lock_owned().await;
+        if let Some(scan) = self.latest() {
+            if scan.fetched_at >= requested
+                || (force && scan.forced && scan.fetched_at.elapsed() < RESCAN_COOLDOWN)
+            {
+                return scan;
+            }
+        }
+        self.start_scan(guard, force)
+            .await
+            .expect("discovery task failed")
+    }
+
+    /// A dropped HTTP request must not cancel the walk and let the next
+    /// caller start another one from scratch.
+    fn start_scan(
+        self: &Arc<Self>,
+        guard: OwnedMutexGuard<()>,
+        force: bool,
+    ) -> tokio::task::JoinHandle<ScanResult> {
+        let registry = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            registry.refresh(force).await
+        })
+    }
+
+    /// Walk independent roots concurrently with bounded LIST fanout. A
+    /// failed root keeps its previous DBs and their caches.
+    async fn refresh(&self, force: bool) -> ScanResult {
+        let previous = self.latest();
+        let prev = previous
+            .as_ref()
+            .map_or(&[][..], |s| s.listing.dbs.as_slice());
         let mut complete = true;
         let mut found = Vec::new();
+        let mut roots = Vec::new();
         for store in &self.stores {
             for root in &store.roots {
-                match discover(store.object_store.as_ref(), root, &self.limits).await {
-                    Ok(paths) => found.extend(paths.into_iter().map(|path| DbInfoDto {
-                        id: format!("{}:{}", store.name, path),
-                        store: store.name.clone(),
-                        path,
-                    })),
-                    Err(e) => {
-                        complete = false;
-                        tracing::warn!(
-                            store = store.name,
-                            root,
-                            "discovery failed, keeping previously found DBs: {e}"
-                        );
-                        let root = root.trim_matches('/');
-                        found.extend(
-                            prev.iter()
-                                .filter(|d| d.store == store.name && under_root(&d.path, root))
-                                .cloned(),
-                        );
-                    }
+                roots.push(async move {
+                    let result = discover(store.object_store.as_ref(), root, &self.limits).await;
+                    (store, root, result)
+                });
+            }
+        }
+        let mut walks = stream::iter(roots).buffer_unordered(CONCURRENT_ROOTS);
+        while let Some((store, root, result)) = walks.next().await {
+            match result {
+                Ok(paths) => found.extend(paths.into_iter().map(|path| DbInfoDto {
+                    id: format!("{}:{}", store.name, path),
+                    store: store.name.clone(),
+                    path,
+                })),
+                Err(e) => {
+                    complete = false;
+                    tracing::warn!(
+                        store = store.name,
+                        root,
+                        "discovery failed, keeping previously found DBs: {e}"
+                    );
+                    let root = root.trim_matches('/');
+                    found.extend(
+                        prev.iter()
+                            .filter(|d| d.store == store.name && under_root(&d.path, root))
+                            .cloned(),
+                    );
                 }
             }
         }
@@ -119,16 +172,14 @@ impl Registry {
 
         // Carry caches across scans only for DBs that still exist. An old
         // metrics scrape must never recreate a removed DB's cache.
-        {
-            let mut states = self.dbs.lock().unwrap();
-            *states = found
-                .iter()
-                .map(|db| {
-                    let state = states.remove(&db.id).flatten();
-                    (db.id.clone(), state)
-                })
-                .collect();
-        }
+        let mut snapshot = self.snapshot.lock().unwrap();
+        snapshot.dbs = found
+            .iter()
+            .map(|db| {
+                let state = snapshot.dbs.remove(&db.id).flatten();
+                (db.id.clone(), state)
+            })
+            .collect();
 
         let result = ScanResult {
             listing: Arc::new(DbsDto {
@@ -137,13 +188,26 @@ impl Registry {
             }),
             complete,
             fetched_at: Instant::now(),
+            forced: force,
         };
-        *guard = Some(result.clone());
+        snapshot.latest = Some(result.clone());
         result
     }
 
-    /// Only ids in the current scan resolve. DB paths may contain slashes.
-    pub async fn resolve(&self, id: &str) -> Result<Arc<AppState>, ApiError> {
+    /// Known DBs stay available during discovery, even on the first request
+    /// after expiry. For an unknown ID, await a due scan before returning 404.
+    pub async fn resolve(self: &Arc<Self>, id: &str) -> Result<Arc<AppState>, ApiError> {
+        if let Some(state) = self.state_for(id) {
+            if let Ok(guard) = self.walking.clone().try_lock_owned() {
+                if self
+                    .latest()
+                    .is_some_and(|s| s.fetched_at.elapsed() >= self.scan_ttl)
+                {
+                    self.start_scan(guard, false);
+                }
+            }
+            return Ok(state);
+        }
         self.scan(false).await;
         self.state_for(id)
             .ok_or_else(|| ApiError::NotFound(format!("no such database: {id}")))
@@ -151,8 +215,8 @@ impl Registry {
 
     /// Resolve against an existing scan without another store walk.
     pub fn state_for(&self, id: &str) -> Option<Arc<AppState>> {
-        let mut states = self.dbs.lock().unwrap();
-        let slot = states.get_mut(id)?;
+        let mut snapshot = self.snapshot.lock().unwrap();
+        let slot = snapshot.dbs.get_mut(id)?;
         let state = slot.get_or_insert_with(|| {
             let (name, path) = id.split_once(':').expect("scan builds store:path ids");
             let store = self
@@ -174,7 +238,7 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use futures::stream::BoxStream;
     use slatedb::object_store::memory::InMemory;
@@ -183,6 +247,8 @@ mod tests {
         self, CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta,
         ObjectStore, ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult,
     };
+    use tokio::sync::Notify;
+    use tokio::time::timeout;
 
     /// InMemory wrapper whose delimiter LISTs (what discovery walks) can be
     /// made to fail, simulating a store outage.
@@ -190,6 +256,10 @@ mod tests {
     struct FlakyStore {
         inner: InMemory,
         fail_lists: AtomicBool,
+        walks: AtomicUsize,
+        hold: AtomicBool,
+        started: Notify,
+        resume: Notify,
     }
 
     impl std::fmt::Display for FlakyStore {
@@ -238,6 +308,13 @@ mod tests {
             &self,
             prefix: Option<&Path>,
         ) -> object_store::Result<ListResult> {
+            if prefix.is_none() {
+                self.walks.fetch_add(1, Ordering::Relaxed);
+                if self.hold.load(Ordering::Relaxed) {
+                    self.started.notify_one();
+                    self.resume.notified().await;
+                }
+            }
             if self.fail_lists.load(Ordering::Relaxed) {
                 return Err(object_store::Error::Generic {
                     store: "flaky",
@@ -258,8 +335,13 @@ mod tests {
 
     const DEMO_MANIFEST: &str = "demo/manifest/00000000000000000001.manifest";
 
-    fn registry_over(store: Arc<dyn ObjectStore>) -> Registry {
-        Registry::new(
+    fn elapse(registry: &Registry, duration: Duration) {
+        let mut snapshot = registry.snapshot.lock().unwrap();
+        snapshot.latest.as_mut().unwrap().fetched_at -= duration;
+    }
+
+    fn registry_over(store: Arc<dyn ObjectStore>) -> Arc<Registry> {
+        Arc::new(Registry::new(
             vec![Store {
                 name: "mem".into(),
                 provider: "memory".into(),
@@ -269,10 +351,10 @@ mod tests {
             ScanLimits::default(),
             Duration::from_secs(60),
             Duration::from_secs(5),
-        )
+        ))
     }
 
-    async fn registry_with_one_db() -> Registry {
+    async fn registry_with_one_db() -> Arc<Registry> {
         let store = InMemory::new();
         store
             .put(
@@ -282,6 +364,101 @@ mod tests {
             .await
             .unwrap();
         registry_over(Arc::new(store))
+    }
+
+    #[tokio::test]
+    async fn expired_db_resolves_while_one_background_scan_runs() {
+        let store = Arc::new(FlakyStore::default());
+        store
+            .put(&Path::from(DEMO_MANIFEST), "x".into())
+            .await
+            .unwrap();
+        let registry = registry_over(store.clone());
+        let cached = registry.resolve("mem:demo").await.unwrap();
+        store.hold.store(true, Ordering::Relaxed);
+        elapse(&registry, registry.scan_ttl);
+        store.delete(&Path::from(DEMO_MANIFEST)).await.unwrap();
+
+        // The first request starts discovery. It and subsequent requests
+        // must still see the previous snapshot while the LIST is blocked.
+        for _ in 0..2 {
+            let db = timeout(Duration::from_secs(1), registry.resolve("mem:demo"))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(Arc::ptr_eq(&db, &cached));
+        }
+        timeout(Duration::from_secs(1), store.started.notified())
+            .await
+            .unwrap();
+        assert_eq!(registry.peek_db_count(), Some(1));
+
+        let mut manual = Box::pin(registry.scan(true));
+        assert!(futures::poll!(&mut manual).is_pending());
+        store.hold.store(false, Ordering::Relaxed);
+        store.resume.notify_one();
+        assert!(manual.await.listing.dbs.is_empty());
+        assert!(registry.state_for("mem:demo").is_none());
+        assert_eq!(store.walks.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn manual_scans_survive_disconnects_and_share_a_cooldown() {
+        let store = Arc::new(FlakyStore::default());
+        let registry = registry_over(store.clone());
+        registry.scan(false).await;
+        store.hold.store(true, Ordering::Relaxed);
+        let mut first = Box::pin(registry.scan(true));
+        assert!(futures::poll!(&mut first).is_pending());
+        timeout(Duration::from_secs(1), store.started.notified())
+            .await
+            .unwrap();
+        let mut second = Box::pin(registry.scan(true));
+        assert!(futures::poll!(&mut second).is_pending());
+        drop(first);
+        store.hold.store(false, Ordering::Relaxed);
+        store.resume.notify_one();
+        let joined = second.await;
+        let repeated = registry.scan(true).await;
+        assert!(Arc::ptr_eq(&joined.listing, &repeated.listing));
+        assert_eq!(store.walks.load(Ordering::Relaxed), 2);
+        elapse(&registry, RESCAN_COOLDOWN);
+        registry.scan(true).await;
+        assert_eq!(store.walks.load(Ordering::Relaxed), 3);
+    }
+
+    #[tokio::test]
+    async fn timed_out_root_keeps_its_dbs_as_other_roots_refresh() {
+        let slow = Arc::new(FlakyStore::default());
+        slow.put(&Path::from(DEMO_MANIFEST), "x".into())
+            .await
+            .unwrap();
+        let healthy = Arc::new(FlakyStore::default());
+        let mut registry = registry_over(slow.clone());
+        let config = Arc::get_mut(&mut registry).unwrap();
+        config.limits.root_timeout = Duration::from_millis(100);
+        config.stores.push(Store {
+            name: "other".into(),
+            provider: "memory".into(),
+            object_store: healthy.clone(),
+            roots: vec![String::new()],
+        });
+        let cached = registry.resolve("mem:demo").await.unwrap();
+        healthy
+            .put(&Path::from(DEMO_MANIFEST), "x".into())
+            .await
+            .unwrap();
+        slow.hold.store(true, Ordering::Relaxed);
+        let scan = timeout(Duration::from_secs(1), registry.scan(true))
+            .await
+            .unwrap();
+        assert!(!scan.complete);
+        assert_eq!(scan.listing.dbs.len(), 2);
+        assert!(registry.state_for("other:demo").is_some());
+        assert!(Arc::ptr_eq(
+            &registry.state_for("mem:demo").unwrap(),
+            &cached
+        ));
     }
 
     #[tokio::test]
@@ -326,6 +503,7 @@ mod tests {
         // Recovery: a real deletion is still observed by the next walk.
         store.fail_lists.store(false, Ordering::Relaxed);
         store.delete(&Path::from(DEMO_MANIFEST)).await.unwrap();
+        elapse(&registry, RESCAN_COOLDOWN);
         let scan = registry.scan(true).await;
         assert!(scan.complete);
         assert!(scan.listing.dbs.is_empty());
@@ -359,6 +537,7 @@ mod tests {
             )
             .await
             .unwrap();
+        elapse(&registry, RESCAN_COOLDOWN);
         registry.scan(true).await;
         let new = registry.resolve("mem:demo").await.unwrap();
         assert!(!Arc::ptr_eq(&old, &new));
