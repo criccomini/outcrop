@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use slatedb::bytes::Bytes;
 use slatedb::manifest::{SortedRun, SsTableHandle, SsTableView, VersionedManifest};
 use slatedb::Checkpoint;
+use ulid::Ulid;
 
 use crate::dto::*;
 
@@ -237,7 +238,62 @@ pub fn compaction_dto(c: &slatedb::compactor::Compaction) -> CompactionDto {
                 output_ssts: sub.output_ssts().iter().map(output_sst_dto).collect(),
             })
             .collect(),
+        publication: None,
         active: c.active(),
+    }
+}
+
+// Only sorted-run merges that reuse an input run can publish before the
+// final commit. A worker heartbeat alone doesn't establish publication.
+pub fn has_incremental_output(job: &CompactionDto) -> bool {
+    job.status == "running"
+        && !job.is_drain
+        && job.sources.iter().all(|s| s.kind == "sorted_run")
+        && job
+            .destination
+            .is_some_and(|dest| job.sources.iter().any(|s| s.id.parse() == Ok(dest)))
+        && job.subcompactions.iter().any(|s| !s.output_ssts.is_empty())
+}
+
+fn published_outputs(job: &CompactionDto, destination: impl Iterator<Item = Ulid>) -> Vec<String> {
+    let mut outputs: HashSet<Ulid> = job
+        .subcompactions
+        .iter()
+        .flat_map(|s| &s.output_ssts)
+        .filter_map(|file| file.ulid.parse().ok())
+        .collect();
+    // Several projected views can reference the same physical file.
+    destination
+        .filter(|id| outputs.remove(id))
+        .map(|id| id.to_string())
+        .collect()
+}
+
+pub fn add_publications(version: &mut VersionedCompactionsDto, manifest: &VersionedManifest) {
+    for job in &mut version.compactions {
+        if !has_incremental_output(job) {
+            continue;
+        }
+        let runs = match &job.segment {
+            Some(key) => {
+                let Some(segment) = hex::decode(&key.hex)
+                    .ok()
+                    .and_then(|p| manifest.segment(&p))
+                else {
+                    continue;
+                };
+                segment.compacted()
+            }
+            None => manifest.compacted(),
+        };
+        let Some(run) = runs.iter().find(|run| Some(run.id) == job.destination) else {
+            continue;
+        };
+        let files = run.sst_views().iter().map(|view| view.sst.id.value());
+        job.publication = Some(CompactionPublicationDto {
+            manifest_id: manifest.id(),
+            sst_ulids: published_outputs(job, files),
+        });
     }
 }
 
@@ -253,6 +309,57 @@ pub fn versioned_compactions_dto(vc: &slatedb::VersionedCompactions) -> Versione
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incremental_publication_intersects_worker_output_with_distinct_destination_files() {
+        let visible = Ulid::new();
+        let mut job = CompactionDto {
+            id: Ulid::new().to_string(),
+            status: "running".into(),
+            active: true,
+            is_drain: false,
+            segment: None,
+            sources: vec![SourceDto {
+                kind: "sorted_run".into(),
+                id: "0".into(),
+            }],
+            destination: Some(0),
+            bytes_processed: 0,
+            output_ssts: vec![],
+            worker: None,
+            subcompactions: vec![],
+            publication: None,
+        };
+        assert!(!has_incremental_output(&job));
+        for (index, id) in [visible, Ulid::new()].into_iter().enumerate() {
+            job.subcompactions.push(SubcompactionDto {
+                index,
+                output_ssts: vec![OutputSstDto {
+                    ulid: id.to_string(),
+                    est_bytes: 100,
+                }],
+            });
+        }
+        assert!(has_incremental_output(&job));
+        let destination = [Ulid::new(), visible, visible];
+        assert_eq!(
+            published_outputs(&job, destination.into_iter()),
+            [visible.to_string()]
+        );
+        assert!(published_outputs(&job, std::iter::empty()).is_empty());
+
+        job.status = "compacted".into();
+        assert!(!has_incremental_output(&job));
+        job.status = "running".into();
+        job.destination = Some(1);
+        assert!(!has_incremental_output(&job));
+        job.destination = Some(0);
+        job.sources.push(SourceDto {
+            kind: "l0".into(),
+            id: Ulid::new().to_string(),
+        });
+        assert!(!has_incremental_output(&job));
+    }
 
     #[test]
     fn worker_heartbeat_omits_unset_or_unrepresentable_times() {

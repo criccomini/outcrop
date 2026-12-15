@@ -29,6 +29,9 @@ pub struct ListParams {
     start: Option<u64>,
     end: Option<u64>,
     limit: Option<u64>,
+    /// Check running jobs in the newest version against the live manifest.
+    /// Ignored for historical ranges (start or end specified).
+    progress: Option<bool>,
 }
 
 /// Retained compactions file versions, newest first.
@@ -40,11 +43,27 @@ pub async fn list(
     DbState(state): DbState,
     Query(params): Query<ListParams>,
 ) -> Result<Json<Vec<Arc<VersionedCompactionsDto>>>, ApiError> {
-    Ok(Json(
-        state
-            .compactions(params.start, params.end, params.limit.unwrap_or(20))
-            .await?,
-    ))
+    let mut versions = state
+        .compactions(params.start, params.end, params.limit.unwrap_or(20))
+        .await?;
+    if params.progress == Some(true) && params.start.is_none() && params.end.is_none() {
+        // One shared manifest read, only if a running job has produced output.
+        // History and worker progress remain usable if the manifest is unavailable.
+        if let Some(latest) = versions.first_mut().filter(|v| {
+            v.compactions
+                .iter()
+                .any(crate::convert::has_incremental_output)
+        }) {
+            match state.latest_manifest().await {
+                Ok(Some(manifest)) => {
+                    crate::convert::add_publications(Arc::make_mut(latest), &manifest);
+                }
+                Ok(None) => {}
+                Err(e) => tracing::debug!("couldn't check incremental compaction outputs: {e}"),
+            }
+        }
+    }
+    Ok(Json(versions))
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]

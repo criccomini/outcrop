@@ -67,6 +67,8 @@ export interface components {
             id: string;
             is_drain: boolean;
             output_ssts: components["schemas"]["OutputSstDto"][];
+            /** @description Live observation only. Omitted when the destination couldn't be checked. */
+            publication?: components["schemas"]["CompactionPublicationDto"];
             segment?: components["schemas"]["KeyDto"];
             sources: components["schemas"]["SourceDto"][];
             status: string;
@@ -85,6 +87,18 @@ export interface components {
              * @description Retained manifest used to resolve the job's original sources.
              */
             manifest_id: number;
+        };
+        CompactionPublicationDto: {
+            /**
+             * Format: int64
+             * @description Manifest inspected alongside the running job.
+             */
+            manifest_id: number;
+            /**
+             * @description Distinct worker outputs referenced by the destination run. A view
+             *     may expose only part of a file's key range.
+             */
+            sst_ulids: string[];
         };
         CompactionWorkerDto: {
             /** Format: date-time */
@@ -727,6 +741,7 @@ export type CheckpointDto = components['schemas']['CheckpointDto'];
 export type CheckpointStatusDto = components['schemas']['CheckpointStatusDto'];
 export type CompactionDto = components['schemas']['CompactionDto'];
 export type CompactionInputDto = components['schemas']['CompactionInputDto'];
+export type CompactionPublicationDto = components['schemas']['CompactionPublicationDto'];
 export type CompactionWorkerDto = components['schemas']['CompactionWorkerDto'];
 export type CompactorStateDto = components['schemas']['CompactorStateDto'];
 export type DbInfoDto = components['schemas']['DbInfoDto'];

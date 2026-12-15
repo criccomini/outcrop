@@ -364,6 +364,15 @@ pub struct SubcompactionDto {
 }
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
+pub struct CompactionPublicationDto {
+    /// Manifest inspected alongside the running job.
+    pub manifest_id: u64,
+    /// Distinct worker outputs referenced by the destination run. A view
+    /// may expose only part of a file's key range.
+    pub sst_ulids: Vec<String>,
+}
+
+#[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct CompactionDto {
     pub id: String,
     pub status: String,
@@ -382,6 +391,10 @@ pub struct CompactionDto {
     pub worker: Option<CompactionWorkerDto>,
     /// Worker progress may be available before the job's final outputs.
     pub subcompactions: Vec<SubcompactionDto>,
+    /// Live observation only. Omitted when the destination couldn't be checked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub publication: Option<CompactionPublicationDto>,
     pub active: bool,
 }
 

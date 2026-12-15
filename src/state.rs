@@ -848,13 +848,16 @@ impl AppState {
                     .read_compactor_state_view()
                     .await
                     .map_err(ApiError::from)?;
-                let compactions = view
+                let mut compactions = view
                     .compactions()
                     .map(crate::convert::versioned_compactions_dto);
-                if let Some(dto) = &compactions {
+                if let Some(dto) = &mut compactions {
                     if self.compactions_by_id.get(&dto.id).is_none() {
                         self.compactions_by_id.put(dto.id, Arc::new(dto.clone()));
                     }
+                    // Manifest references can change without a new compactions
+                    // version. Keep them out of the immutable version cache.
+                    crate::convert::add_publications(dto, view.manifest());
                 }
                 Ok::<_, ApiError>(CompactorStateDto {
                     manifest_id: view.manifest().id(),
