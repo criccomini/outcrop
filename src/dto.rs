@@ -509,8 +509,18 @@ pub struct WalDto {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub wal_object_store_uri: Option<String>,
-    /// Newest first, truncated to the requested limit.
+    /// Number of files newer than the first entry of this page.
+    pub offset: usize,
+    /// Inclusive end ID to request for the preceding page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub newer_id: Option<u64>,
+    /// Newest first, ending at the requested ID and bounded by the limit.
     pub entries: Vec<WalSstDto>,
+    /// Optional bounded overview for listings larger than the file limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub history: Option<Vec<WalSstDto>>,
 }
 
 /// Aggregate view of one SST-list change: enough for a feed line.

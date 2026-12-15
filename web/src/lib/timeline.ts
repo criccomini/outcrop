@@ -46,6 +46,12 @@ const intervals = [
   ...[1, 2, 7, 14, 30, 90, 180, 365].map((n) => n * DAY),
 ]
 
+export function clockText(format: Intl.DateTimeFormat, time: number, showPeriod: boolean) {
+  return format.formatToParts(time)
+    .filter((part) => part.type !== 'dayPeriod' || showPeriod)
+    .map((part) => part.value).join('').trim()
+}
+
 export function clockLabels(start: number, end: number, width: number, spacing = 74) {
   const desired = (end - start) / Math.max(1, Math.floor(width / spacing))
   const step = intervals.find((n) => n >= desired) ?? Math.ceil(desired / DAY) * DAY
@@ -65,9 +71,7 @@ export function clockLabels(start: number, end: number, width: number, spacing =
   let right = -Infinity
   for (let t = first; t <= end; t += step) {
     const x = Math.round(width * (t - start) / (end - start))
-    const text = format.formatToParts(t)
-      .filter((part) => part.type !== 'dayPeriod' || end - start >= 12 * 60 * MINUTE)
-      .map((part) => part.value).join('').trim()
+    const text = clockText(format, t, end - start >= 12 * 60 * MINUTE)
     const half = text.length * 3.25
     if (x - half < Math.max(0, right) || x + half > width) continue
     labels.push({ x, text })

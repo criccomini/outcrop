@@ -1,5 +1,6 @@
 import { Fragment, useLayoutEffect, useRef } from 'react'
 import { Link } from 'react-router-dom'
+import { useWal } from '../api/client'
 import type { WalDto, WalSstDto } from '../api/types'
 import { useDbId, useDbPath } from '../lib/dbroute'
 import { useEscape } from '../lib/escape'
@@ -25,24 +26,41 @@ export function WalFiles({ wal, now, position, onChange }: {
   position: WalPosition
   onChange: (position: WalPosition) => void
 }) {
-  const files = wal.entries
+  // The initial response handles most page changes locally. Fetch a new
+  // slice only when an older page falls outside that bounded listing.
+  const lastFullPage = wal.entries.at(-pageSize)
+  const needsPage = wal.entries.length < wal.total_count && position.anchor !== undefined
+    && (!lastFullPage || position.anchor < lastFullPage.id)
+  const older = useWal(pageSize, { end: position.anchor, enabled: needsPage })
+  const listing = needsPage && older.data?.entries.length ? older.data : wal
+  const files = listing.entries
   const start = walPageStart(files, position.anchor, pageSize)
   const page = files.slice(start, start + pageSize)
-  const end = start + page.length
+  const offset = listing.offset + start
+  const end = offset + page.length
   const selected = page.find((file) => file.id === position.open)
   const list = useRef<HTMLDivElement>(null)
   const expanded = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     expanded.current?.scrollIntoView({ block: 'nearest' })
   }, [selected?.id])
-  useEscape(!!selected, () => onChange({ anchor: start ? page[0].id : undefined }))
+  const close = () => onChange({ anchor: offset ? page[0].id : undefined })
+  useEscape(!!selected, close)
 
-  function changePage(index: number) {
-    onChange({ anchor: index > 0 ? files[index].id : undefined })
+  function changePage(anchor?: number) {
+    onChange({ anchor })
     list.current?.focus({ preventScroll: true })
     list.current?.scrollIntoView({ block: 'start' })
   }
 
+  if (needsPage && older.isError) {
+    return (
+      <div className="p-4 text-sm text-ink-4">
+        {older.error.message}{' '}
+        <button className="cursor-pointer text-accent-high hover:underline" onClick={() => changePage()}>Show latest</button>
+      </div>
+    )
+  }
   return (
     <>
       <div ref={list} tabIndex={-1} className="scroll-mt-14 px-3.5 pb-1 outline-none sm:px-5">
@@ -72,9 +90,7 @@ export function WalFiles({ wal, now, position, onChange }: {
                 <button
                   type="button"
                   aria-expanded={open}
-                  onClick={() => onChange(open
-                    ? { anchor: start ? page[0].id : undefined }
-                    : { anchor: page[0].id, open: id })}
+                  onClick={() => open ? close() : onChange({ anchor: page[0].id, open: id })}
                   className={`${columns} min-h-11 w-full cursor-pointer border-ink-7/60 text-left text-xs sm:min-h-10 sm:text-[13px] ${i < page.length - 1 && !open ? 'border-b' : ''}`}
                 >
                   <span className="flex items-center gap-1.5 font-mono font-semibold break-all sm:gap-2">
@@ -95,17 +111,17 @@ export function WalFiles({ wal, now, position, onChange }: {
       </div>
       <div className="flex flex-wrap items-center justify-between gap-1 border-t border-ink-7 px-3.5 py-2.5 text-xs text-ink-4 max-[360px]:text-[11px] sm:px-5">
         <span>
-          {start + 1}–{end} of {files.length.toLocaleString()}
-          {files.length < wal.total_count
-            ? ` newest files (${wal.total_count.toLocaleString()} retained)`
-            : <span className="max-[380px]:hidden">{files.length === 1 ? ' file' : ' files'}</span>}
+          {offset + 1}–{end} of {listing.total_count.toLocaleString()}
+          <span className="max-[380px]:hidden">{listing.total_count === 1 ? ' file' : ' files'}</span>
         </span>
         <div className="flex gap-1.5">
-          {start > pageSize && (
-            <button type="button" className="cursor-pointer px-1 font-medium text-accent-high hover:underline" onClick={() => changePage(0)}>Latest</button>
+          {offset > pageSize && (
+            <button type="button" className="cursor-pointer px-1 font-medium text-accent-high hover:underline" onClick={() => changePage()}>Latest</button>
           )}
-          <button type="button" className={pager} disabled={!start} onClick={() => changePage(start - pageSize)}>Newer</button>
-          <button type="button" className={pager} disabled={end >= files.length} onClick={() => changePage(end)}>Older</button>
+          <button type="button" className={pager} disabled={!offset}
+            onClick={() => changePage(offset <= pageSize ? undefined : files[start - pageSize]?.id ?? listing.newer_id)}>Newer</button>
+          <button type="button" className={pager} disabled={end >= listing.total_count}
+            onClick={() => changePage(page[page.length - 1].id - 1)}>Older</button>
         </div>
       </div>
     </>

@@ -148,7 +148,11 @@ Everything the UI shows comes from a JSON API you can use directly:
   Use `manifest_id` for a historical tree and `segment` to prioritize a
   segment. Full IDs also support object, history and compaction lookups.
 - `GET /api/dbs/{db}/wal` returns up to `limit` files (default 200, maximum
-  2,000), newest ID first. Replay totals include every listed file above
+  2,000), newest ID first. Pass `end` to start at or below a WAL ID.
+  With `history=true`, a listing larger than the limit also includes a
+  time overview bounded by the same limit. It keeps the oldest and
+  newest writes plus the largest file per time interval when space permits.
+  Replay totals include every listed file above
   `replay_after_wal_id`, including writes newer than the manifest. Write
   rates use retained files in the 30, 60 and 180 seconds ending at the
   cached listing's `observed_at`. Both calculations cover the full main

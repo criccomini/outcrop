@@ -6,15 +6,15 @@ import { SegmentedControl } from '../components/SegmentedControl'
 import { WalChart } from '../components/WalChart'
 import { WalFiles, type WalPosition } from '../components/WalFiles'
 import { formatBytes } from '../lib/format'
-import { walAge } from '../lib/wal'
+import { walAge, type WalRange } from '../lib/wal'
 
 const card = 'rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm'
-const rangeLabel = (s: number) => s < 60 ? `${s}s` : `${s / 60}m`
+const rangeLabel = (s: WalRange) => s === 'All' ? s : s < 60 ? `${s}s` : `${s / 60}m`
 const count = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'file' : 'files'}`
 
 export default function Wal() {
-  // One bounded snapshot keeps the timeline and file list in sync.
-  const query = useWal(2000)
+  const [range, setRange] = useState<WalRange>(180)
+  const query = useWal(2000, { history: range === 'All' })
   return (
     <div>
       <h1 className="text-3xl">WAL</h1>
@@ -28,14 +28,15 @@ export default function Wal() {
           <section className={`${card} mt-5 p-4 text-sm text-ink-4`}>
             No WAL files are currently stored. They may have been garbage-collected, or no writes have occurred yet.
           </section>
-        ) : <WalView wal={wal} />}
+        ) : <WalView wal={wal} range={range} onRange={setRange} />}
       </QueryGate>
     </div>
   )
 }
 
-function WalView({ wal }: { wal: WalDto }) {
-  const [seconds, setSeconds] = useState(180)
+function WalView({ wal, range, onRange }: { wal: WalDto; range: WalRange; onRange: (range: WalRange) => void }) {
+  // GC can remove most of the older history. Keep the recent rate for All.
+  const seconds = range === 'All' ? 180 : range
   const stats = wal.write_stats.find((s) => s.seconds === seconds) ?? wal.write_stats[0]
   const [position, setPosition] = useState<WalPosition>({})
   const [now, setNow] = useState(Date.now)
@@ -45,7 +46,7 @@ function WalView({ wal }: { wal: WalDto }) {
   }, [])
   const select = useCallback((id: number) => {
     const index = wal.entries.findIndex((file) => file.id === id)
-    if (index >= 0) setPosition({ anchor: wal.entries[Math.max(0, index - 2)].id, open: id })
+    setPosition({ anchor: index < 0 ? id : wal.entries[Math.max(0, index - 2)].id, open: id })
   }, [wal.entries])
   const rate = stats.bytes / stats.seconds
   const frequency = stats.count === stats.seconds ? '1 file/s' : `${(stats.count / stats.seconds).toFixed(2)} files/s`
@@ -74,17 +75,17 @@ function WalView({ wal }: { wal: WalDto }) {
           />
         </dl>
         <div className="border-t border-ink-7 px-3.5 py-3 sm:px-5 sm:py-4">
-          <div className="flex flex-wrap items-center justify-between gap-1">
+          <div className="flex flex-wrap items-center justify-between gap-1 max-[360px]:[&_button]:min-w-8 max-[360px]:[&_button]:px-1">
             <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">WAL file sizes</h2>
-            <SegmentedControl
+            <SegmentedControl<WalRange>
               label="WAL time range"
-              options={wal.write_stats.map((s) => s.seconds)}
-              value={stats.seconds}
+              options={[...wal.write_stats.map((s) => s.seconds), 'All']}
+              value={range}
               format={rangeLabel}
-              onChange={setSeconds}
+              onChange={onRange}
             />
           </div>
-          <WalChart wal={wal} stats={stats} onSelect={select} />
+          <WalChart wal={wal} stats={range === 'All' ? undefined : stats} onSelect={select} />
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3 sm:gap-x-4 sm:text-xs">
             <span className="inline-flex items-center gap-1.5">
               <i className="size-2 rounded-xs bg-ink-5/85 sm:size-2.5" />In LSM

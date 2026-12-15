@@ -1,11 +1,14 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import type { WalDto, WalWriteStatsDto } from '../api/types'
 import { useEscape, ESCAPE_SOFT } from '../lib/escape'
-import { formatBytes } from '../lib/format'
+import { formatBytes, formatDuration } from '../lib/format'
 import { walLayout } from '../lib/wal'
 
 const clock = new Intl.DateTimeFormat(undefined, {
   hour: 'numeric', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3,
+})
+const dateClock = new Intl.DateTimeFormat(undefined, {
+  month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
 })
 const left = 38
 const bottom = 161
@@ -15,7 +18,7 @@ export const WalChart = memo(function WalChart({
   wal, stats, onSelect,
 }: {
   wal: WalDto
-  stats: WalWriteStatsDto
+  stats?: WalWriteStatsDto
   onSelect: (id: number) => void
 }) {
   const plot = useRef<HTMLDivElement>(null)
@@ -29,16 +32,18 @@ export const WalChart = memo(function WalChart({
     return () => observer.disconnect()
   }, [])
 
+  const all = !stats
   const layout = useMemo(() => walLayout(
-    wal.entries, wal.replay_after_wal_id, Date.parse(wal.observed_at), stats.seconds, width,
-  ), [wal, stats.seconds, width])
-  const { bars, labels, ticks, unit, marker, top, nearest } = layout
+    stats ? wal.entries : wal.history ?? wal.entries,
+    wal.replay_after_wal_id, Date.parse(wal.observed_at), stats?.seconds ?? 'All', width,
+  ), [wal, stats, width])
+  const { bars, labels, ticks, unit, marker, fraction, log, gaps, nearest } = layout
   const [focus, setFocus] = useState<number>()
   const active = bars.findIndex((bar) => bar.file.id === focus)
   const hit = bars[active]
   const cursor = hit ?? bars.at(-1)
   const fromLeft = marker !== undefined && marker < width / 2
-  const y = (bytes: number) => bottom - Math.max(1.5, bytes / top * height)
+  const y = (bytes: number) => bottom - Math.max(1.5, fraction(bytes) * height)
   const atPointer = (e: PointerEvent<HTMLDivElement>) =>
     nearest(e.clientX - e.currentTarget.getBoundingClientRect().left - left)
 
@@ -117,6 +122,14 @@ export const WalChart = memo(function WalChart({
                   <text y="20" textAnchor="middle">{text}</text>
                 </g>
               ))}
+              {gaps.map((gap) => (
+                <g key={gap.x} transform={`translate(${gap.x})`}>
+                  <rect y="27" width={gap.width} height={height - 1} className="fill-surface-0" />
+                  <path d={`M0 27V${bottom}M${gap.width} 27V${bottom}`} strokeDasharray="3 3" className="stroke-ink-6" />
+                  <text x={gap.width / 2} y="92" textAnchor="middle">{formatDuration(gap.ms)}</text>
+                  <text x={gap.width / 2} y="106" textAnchor="middle">gap</text>
+                </g>
+              ))}
               {bars.map(({ file, pending, x, width: w }) => (
                 <rect key={file.id} x={x - w / 2} y={y(file.size_bytes)} width={w}
                   height={bottom - y(file.size_bytes)} rx={Math.min(w / 2, 2)}
@@ -155,13 +168,21 @@ export const WalChart = memo(function WalChart({
               <span className="font-mono">#{hit.file.id}</span>
               <span>{formatBytes(hit.file.size_bytes)}</span>
             </div>
-            <div className="mt-1 flex justify-between gap-2 text-[11px] text-ink-7">
-              <span>{clock.format(hit.time)}</span><span>{hit.pending ? 'To replay' : 'In LSM'}</span>
+            <div className="mt-1 flex flex-wrap justify-between gap-x-2 text-[11px] text-ink-7">
+              <span>{(all ? dateClock : clock).format(hit.time)}</span><span>{hit.pending ? 'To replay' : 'In LSM'}</span>
             </div>
           </div>
         )}
       </div>
-      {stats.count > bars.length && (
+      {all && bars.length > 0 && (
+        <p className="mt-2 text-[11px] text-ink-4 sm:text-xs">
+          {dateClock.formatRange(bars[0].time, bars[bars.length - 1].time)}
+          {gaps.length > 0 && ' · Gaps between retained files shortened'}
+          {log && ' · Log scale'}
+          {wal.history && ' · Peak file per interval plus first and last files'}
+        </p>
+      )}
+      {stats && stats.count > bars.length && (
         <p className="mt-2 text-xs text-ink-4">
           Chart shows {bars.length.toLocaleString()} of {stats.count.toLocaleString()} files in this range.
         </p>

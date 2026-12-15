@@ -7,10 +7,14 @@ use crate::dto::{ObjectEntry, WalDto, WalSstDto, WalWriteStatsDto};
 use crate::error::ApiError;
 use crate::routes::DbState;
 
-#[derive(Deserialize, utoipa::IntoParams)]
+#[derive(Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct WalParams {
     limit: Option<usize>,
+    /// List files at or below this WAL ID.
+    end: Option<u64>,
+    /// Include a time overview if the retained files exceed the page size.
+    history: Option<bool>,
 }
 
 #[utoipa::path(get, path = "/api/dbs/{db}/wal", tag = "wal", params(crate::routes::DbPathParam, WalParams), responses(
@@ -27,6 +31,10 @@ pub async fn wal(
     let m = state.require_manifest(None).await?;
 
     let (observed_at, entries) = state.wal_snapshot().await?;
+    let end = params
+        .end
+        .map_or(entries.len(), |id| entries.partition_point(|e| e.id <= id));
+    let offset = entries.len() - end;
     // A writer can append after the manifest was published. Count actual
     // files above the boundary, even at or beyond next_wal_sst_id.
     let replay = &entries[entries.partition_point(|e| e.id <= m.replay_after_wal_id())..];
@@ -44,13 +52,43 @@ pub async fn wal(
         total_bytes,
         total_count: entries.len(),
         wal_object_store_uri: m.wal_object_store_uri().map(|s| s.to_string()),
-        entries: entries
+        offset,
+        newer_id: (offset > 0).then(|| entries[end + offset.min(limit) - 1].id),
+        entries: entries[..end]
             .iter()
             .rev()
             .take(limit)
             .map(WalSstDto::from)
             .collect(),
+        history: (params.history.unwrap_or(false) && entries.len() > limit)
+            .then(|| history(&entries, limit)),
     }))
+}
+
+/// Bound the overview independently of retention. Preserve the two time
+/// endpoints and the largest real file in each intervening time bucket so
+/// clicking a peak can still open its exact file, even beyond the first page.
+fn history(entries: &[ObjectEntry<u64>], limit: usize) -> Vec<WalSstDto> {
+    let mut buckets: Vec<Option<&ObjectEntry<u64>>> = vec![None; limit];
+    let first = entries.iter().min_by_key(|e| e.last_modified).unwrap();
+    let last = entries.iter().max_by_key(|e| e.last_modified).unwrap();
+    buckets[0] = Some(first);
+    buckets[limit - 1] = Some(last);
+    if limit > 2 {
+        let start = first.last_modified.timestamp_millis();
+        let span = last.last_modified.timestamp_millis() - start + 1;
+        for e in entries {
+            if e.id == first.id || e.id == last.id {
+                continue;
+            }
+            let elapsed = e.last_modified.timestamp_millis() - start;
+            let i = 1 + (elapsed as u128 * (limit - 2) as u128 / span as u128) as usize;
+            if buckets[i].is_none_or(|prev| prev.size_bytes < e.size_bytes) {
+                buckets[i] = Some(e);
+            }
+        }
+    }
+    buckets.into_iter().flatten().map(WalSstDto::from).collect()
 }
 
 fn write_stats(entries: &[ObjectEntry<u64>], end: DateTime<Utc>) -> Vec<WalWriteStatsDto> {
@@ -104,7 +142,15 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let fetch = |limit| wal(DbState(state.clone()), Query(WalParams { limit }));
+        let fetch = |limit| {
+            wal(
+                DbState(state.clone()),
+                Query(WalParams {
+                    limit,
+                    ..Default::default()
+                }),
+            )
+        };
         let page = fetch(Some(1)).await.unwrap().0;
         let all = fetch(None).await.unwrap().0;
         assert_eq!(page.entries.len(), 1);
@@ -127,6 +173,43 @@ mod tests {
         assert_eq!(page.observed_at, all.observed_at);
         assert_eq!(page.write_stats[0].count, all.entries.len());
         assert_eq!(page.write_stats[0].bytes, all.total_bytes);
+        assert_eq!(page.offset, 0);
+        assert!(page.history.is_none());
+        let older = wal(
+            DbState(state),
+            Query(WalParams {
+                limit: Some(1),
+                end: Some(next + 1),
+                history: Some(true),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(older.offset, 1);
+        assert_eq!(older.entries[0].id, next);
+        assert_eq!(older.newer_id, Some(next + 2));
+        assert_eq!(older.history.unwrap().len(), 1);
+        assert_eq!(older.replay_bytes, page.replay_bytes);
+    }
+
+    #[test]
+    fn history_keeps_endpoints_and_peaks_with_unordered_and_tied_times() {
+        let start = Utc::now();
+        let mut entries =
+            [(1, 1, 5), (2, 0, 1), (3, 1, 7), (4, 8, 99), (5, 9, 3)].map(|(id, at, size_bytes)| {
+                ObjectEntry {
+                    id,
+                    size_bytes,
+                    last_modified: start + chrono::Duration::seconds(at),
+                }
+            });
+        let ids = |files: Vec<WalSstDto>| files.into_iter().map(|e| e.id).collect::<Vec<_>>();
+        assert_eq!(ids(history(&entries, 4)), [2, 3, 4, 5]);
+        for e in &mut entries {
+            e.last_modified = start;
+        }
+        assert_eq!(ids(history(&entries, 4)), [1, 4, 5]);
     }
 
     #[test]

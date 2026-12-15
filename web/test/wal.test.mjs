@@ -58,3 +58,32 @@ test('relative write times include seconds for recent files and tolerate clock s
     assert.equal(walAge(file(1, age).last_modified, end), text)
   }
 })
+
+test('All keeps both endpoints, breaks up long retention gaps and keeps old files selectable', () => {
+  const files = [file(50, 1), file(46, 2), file(40, 300), file(9, 8000), file(1, 12000, 975000)]
+  for (const width of [210, 1040]) {
+    const chart = walLayout(files, 46, end, 'All', width)
+    assert.deepEqual(chart.bars.map(b => b.file.id), [1, 9, 40, 46, 50])
+    assert.deepEqual(chart.bars.map(b => chart.nearest(b.x)), [1, 9, 40, 46, 50])
+    assert.equal(chart.gaps.length, 2)
+    for (const gap of chart.gaps) {
+      assert.equal(chart.nearest(gap.x + gap.width / 2), undefined)
+    }
+    assert.ok(chart.marker > chart.bars[3].x && chart.marker < chart.bars[4].x)
+    assert.equal(chart.log, true)
+    assert.equal(chart.fraction(0), 0)
+    assert.equal(chart.fraction(chart.top), 1)
+    assert.ok(chart.fraction(43581) > 43581 / chart.top)
+    assert.ok(chart.labels.every(l => l.x >= 0 && l.x <= width))
+  }
+  assert.equal(walLayout(files, 46, end, 180, 600).log, false)
+})
+
+test('All handles a single old timestamp and no retained files', () => {
+  for (const files of [[], [file(1, 10000)], [file(2, 10000), file(1, 10000)]]) {
+    const chart = walLayout(files, 1, end, 'All', 260)
+    assert.equal(chart.bars.length, files.length)
+    assert.ok(chart.bars.every(b => Number.isFinite(b.x) && chart.nearest(b.x) === b.file.id))
+    assert.equal(chart.gaps.length, 0)
+  }
+})

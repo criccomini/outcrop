@@ -622,16 +622,25 @@ export interface components {
             id: number;
         };
         WalDto: {
-            /** @description Newest first, truncated to the requested limit. */
+            /** @description Newest first, ending at the requested ID and bounded by the limit. */
             entries: components["schemas"]["WalSstDto"][];
+            /** @description Optional bounded overview for listings larger than the file limit. */
+            history?: components["schemas"]["WalSstDto"][];
             /** Format: date-time */
             last_write_at?: string;
             /** Format: int64 */
             manifest_id: number;
+            /**
+             * Format: int64
+             * @description Inclusive end ID to request for the preceding page.
+             */
+            newer_id?: number;
             /** Format: int64 */
             next_wal_sst_id: number;
             /** Format: date-time */
             observed_at: string;
+            /** @description Number of files newer than the first entry of this page. */
+            offset: number;
             /** Format: date-time */
             oldest_replay_at?: string;
             /** Format: int64 */

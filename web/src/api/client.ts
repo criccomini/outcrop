@@ -210,11 +210,19 @@ export function useSst(ulid: string) {
   })
 }
 
-export function useWal(limit = 200) {
+export function useWal(limit = 200, { end, history = false, enabled = true }: {
+  end?: number
+  history?: boolean
+  enabled?: boolean
+} = {}) {
   const db = useDbId()
+  const params = new URLSearchParams({ limit: String(limit) })
+  if (end !== undefined) params.set('end', String(end))
+  if (history) params.set('history', 'true')
   return useQuery<WalDto, ApiRequestError>({
-    queryKey: [db, 'wal', limit],
-    queryFn: () => fetchJson(`${api(db)}/wal?limit=${limit}`),
+    queryKey: [db, 'wal', params.toString()],
+    queryFn: () => fetchJson(`${api(db)}/wal?${params}`),
+    enabled,
     meta: { live: true },
     placeholderData: keepPreviousData,
   })
