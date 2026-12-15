@@ -7,16 +7,18 @@ import { formatBytes, formatTime } from '../lib/format'
 import { metrics, signedChange, sizeMetrics, type HistoryRow } from '../lib/manifestHistory'
 import { formatEffectiveRange, keyText } from '../lib/range'
 import { Drawer } from './Details'
+import { ChangeBadge } from './ManifestChanges'
+import { NavIcon } from './NavIcon'
 
-const stamp = new Intl.DateTimeFormat(undefined, {
-  year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit',
-  second: '2-digit', fractionalSecondDigits: 3, timeZoneName: 'short',
+const date = new Intl.DateTimeFormat(undefined, { year: 'numeric', month: 'short', day: 'numeric' })
+const clock = new Intl.DateTimeFormat(undefined, {
+  hour: 'numeric', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, timeZoneName: 'short',
 })
 const fields = {
   l0_count: 'L0 SSTs', sorted_run_count: 'Sorted runs', sst_count: 'SSTs',
   checkpoint_count: 'Checkpoints', writer_epoch: 'Writer epoch', compactor_epoch: 'Compactor epoch',
 }
-const link = 'font-medium text-accent-high hover:underline'
+const link = 'inline-flex min-h-10 items-center justify-center gap-2 rounded-md border border-ink-7 bg-surface-1 px-2 py-1.5 text-[13px] font-medium text-ink-2 shadow-sm transition-colors hover:border-accent/50 hover:bg-accent-low/30 hover:text-accent-high focus-visible:outline-accent max-[360px]:gap-1.5 max-[360px]:text-xs sm:min-h-9'
 
 function Delta({ value, bytes = false }: { value: number; bytes?: boolean }) {
   if (!value) return null
@@ -27,19 +29,38 @@ function Delta({ value, bytes = false }: { value: number; bytes?: boolean }) {
   )
 }
 
+function ManifestHeading({ row }: { row: HistoryRow }) {
+  const { kind, version } = row
+  return (
+    <div className="flex min-h-8 min-w-0 flex-wrap items-center gap-x-3 gap-y-1 max-[380px]:gap-x-2">
+      <h3 className="font-sans! text-lg font-semibold tracking-tight max-[380px]:text-base">
+        Manifest <span className="font-mono break-all text-accent-high">#{version.id}</span>
+      </h3>
+      {kind !== 'other' && <ChangeBadge kind={kind} labeled />}
+    </div>
+  )
+}
+
 export function ManifestDrawer({ row, onClose }: { row: HistoryRow; onClose: () => void }) {
   const dbPath = useDbPath()
   const { version, previous } = row
+  const written = version.last_modified ? new Date(version.last_modified) : undefined
   return (
-    <Drawer title="Manifest" id={`#${version.id}`} onClose={onClose}>
-      {version.last_modified && (
-        <time dateTime={version.last_modified} className="mt-1.5 block text-xs text-ink-4">
-          {stamp.format(Date.parse(version.last_modified))}
+    <Drawer title="Manifest" id={`#${version.id}`} heading={<ManifestHeading row={row} />} onClose={onClose}>
+      {written && (
+        <time dateTime={version.last_modified} className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-ink-4 tabular-nums">
+          <span>{date.format(written)}</span>
+          <span className="text-ink-5" aria-hidden="true">·</span>
+          <span>{clock.format(written)}</span>
         </time>
       )}
-      <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-xs">
-        <Link className={link} to={dbPath(`/manifests/${version.id}`)}>Full manifest →</Link>
-        <Link className={link} to={dbPath(`/lsm?manifest_id=${version.id}`)}>LSM tree →</Link>
+      <div className="mt-4 grid grid-cols-2 gap-2">
+        <Link className={link} to={dbPath(`/manifests/${version.id}`)}>
+          <NavIcon name="files" /> Full manifest
+        </Link>
+        <Link className={link} to={dbPath(`/lsm?manifest_id=${version.id}`)}>
+          <NavIcon name="layers" /> LSM tree
+        </Link>
       </div>
       <dl className="my-4 grid grid-cols-2 gap-x-3 gap-y-3 border-y border-ink-7 py-4 tabular-nums">
         {sizeMetrics.map(key => (

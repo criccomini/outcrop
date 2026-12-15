@@ -21,11 +21,13 @@ export function SectionTitle({ children }: { children: ReactNode }) {
 export function Drawer({
   title,
   id,
+  heading,
   onClose,
   children,
 }: {
   title: string
   id: string
+  heading?: ReactNode
   onClose: () => void
   children: ReactNode
 }) {
@@ -41,17 +43,21 @@ export function Drawer({
   return (
     <aside role="dialog" aria-label={`${title} ${id}`} className="fixed inset-y-0 right-0 z-30 w-full max-w-[26rem] overflow-y-auto border-l border-ink-7 bg-surface-1 p-5 shadow-lg xl:top-14 xl:z-10">
       <div className="flex items-start justify-between gap-2">
-        <div>
-          <h3 className="font-serif text-lg text-ink-1">{title}</h3>
-          <div className="font-mono text-xs break-all text-ink-4">{id}</div>
-        </div>
+        {heading ?? (
+          <div>
+            <h3 className="font-serif text-lg text-ink-1">{title}</h3>
+            <div className="font-mono text-xs break-all text-ink-4">{id}</div>
+          </div>
+        )}
         <button
           ref={close}
           onClick={onClose}
-          className="cursor-pointer rounded-md px-2 py-1 text-ink-4 hover:bg-surface-2 hover:text-ink-1"
+          className="grid size-8 shrink-0 cursor-pointer place-items-center rounded-md text-ink-4 hover:bg-surface-2 hover:text-ink-1 focus-visible:outline-accent"
           aria-label="Close"
         >
-          ✕
+          <svg width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" aria-hidden="true">
+            <path d="m5 5 10 10M15 5 5 15" />
+          </svg>
         </button>
       </div>
       {children}

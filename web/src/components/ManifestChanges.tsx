@@ -7,12 +7,17 @@ const kinds = Object.keys(changes) as ChangeKind[]
 const columns = 'grid grid-cols-[minmax(3.5rem,auto)_1fr_auto] items-center gap-x-2 px-3 sm:grid-cols-[1fr_1fr_3.5fr_minmax(6.5rem,1fr)_1rem] sm:gap-x-3 sm:px-5'
 const pager = 'cursor-pointer rounded-md border border-ink-7 px-2 py-1.5 enabled:hover:bg-surface-2 disabled:cursor-default disabled:opacity-40 max-[360px]:px-1.5 sm:px-2.5'
 
-function ChangeIcon({ kind }: { kind: ChangeKind }) {
+export function ChangeBadge({ kind, labeled = false }: { kind: ChangeKind; labeled?: boolean }) {
+  const change = changes[kind]
+  const color = labeled && kind === 'compaction' ? 'text-accent-high' : change.color
   return (
-    <span className={`grid size-5 shrink-0 place-items-center rounded-md bg-current/10 sm:size-6 ${changes[kind].color}`}>
-      <svg className="size-3.5 sm:size-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-        <path d={changes[kind].icon} />
+    <span className={`inline-flex shrink-0 items-center justify-center rounded-md bg-current/10 ${color} ${labeled
+      ? 'gap-1 px-2 py-1 text-[11px] leading-3.5 font-semibold max-[380px]:px-1.5'
+      : 'size-5 sm:size-6'}`}>
+      <svg className={labeled ? 'size-3.5 max-[380px]:hidden' : 'size-3.5 sm:size-4'} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+        <path d={change.icon} />
       </svg>
+      {labeled && change.label}
     </span>
   )
 }
@@ -89,7 +94,7 @@ export function ManifestChanges({
             </span>
             <span className="hidden sm:block">{age}</span>
             <span className="flex min-w-0 items-center gap-1.5 sm:gap-2.5">
-              <ChangeIcon kind={kind} />
+              <ChangeBadge kind={kind} />
               <span className="line-clamp-2 wrap-anywhere">
                 {title}{tag && <span className="ml-1 hidden font-mono text-xs text-ink-4 sm:inline"> · {tag}</span>}
               </span>
