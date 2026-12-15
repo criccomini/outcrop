@@ -1,161 +1,140 @@
-import { useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { useWal } from '../api/client'
-import { HelpTip } from '../components/HelpTip'
-import { Panel, Stat } from '../components/Panel'
+import type { WalDto } from '../api/types'
 import { QueryGate } from '../components/QueryGate'
-import { WalSstDrawer } from '../components/WalSstDrawer'
-import { formatBytes, formatRelative, formatTime } from '../lib/format'
+import { SegmentedControl } from '../components/SegmentedControl'
+import { WalChart } from '../components/WalChart'
+import { WalFiles, type WalPosition } from '../components/WalFiles'
+import { formatBytes } from '../lib/format'
+import { walAge } from '../lib/wal'
 
-/** Server cap on one page of WAL entries. */
-const WAL_LIMIT_MAX = 2000
+const card = 'rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm'
+const rangeLabel = (s: number) => s < 60 ? `${s}s` : `${s / 60}m`
+const count = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'file' : 'files'}`
 
 export default function Wal() {
-  const [limit, setLimit] = useState(200)
-  const query = useWal(limit)
-  const [selected, setSelected] = useState<number | null>(null)
+  // One bounded snapshot keeps the timeline and file list in sync.
+  const query = useWal(2000)
   return (
     <div>
       <h1 className="text-3xl">WAL</h1>
       <QueryGate query={query}>
-        {(wal) => {
-          const window = Math.max(
-            0,
-            wal.next_wal_sst_id - 1 - wal.replay_after_wal_id,
-          )
-          return (
-            <div className="mt-6 space-y-6">
-              <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-                <Stat
-                  label="WAL SSTs"
-                  value={wal.total_count.toLocaleString()}
-                  sub={`${formatBytes(wal.total_bytes)} total`}
-                />
-                <Stat
-                  label="Un-replayed window"
-                  value={window.toLocaleString()}
-                  sub={`replay after #${wal.replay_after_wal_id} · next #${wal.next_wal_sst_id}`}
-                />
-                <Stat
-                  label="Newest write"
-                  value={
-                    wal.entries.length > 0
-                      ? formatRelative(wal.entries[0].last_modified)
-                      : '—'
-                  }
-                  sub={
-                    wal.entries.length > 0
-                      ? formatTime(wal.entries[0].last_modified)
-                      : 'no WAL SSTs'
-                  }
-                />
-                <Stat
-                  label="WAL store"
-                  value={wal.wal_object_store_uri ? 'separate' : 'main'}
-                  sub={wal.wal_object_store_uri ?? 'same object store as the DB'}
-                />
-              </div>
-
-              <Panel
-                title={`WAL SSTs (${wal.total_count.toLocaleString()})`}
-                action={
-                  <HelpTip>
-                    Newest first. Un-replayed SSTs (id above the replay
-                    watermark) would be re-read into memtables on writer
-                    restart; replayed ones are awaiting garbage collection.
-                  </HelpTip>
-                }
-              >
-                {wal.entries.length === 0 ? (
-                  <span className="text-sm text-ink-5">
-                    {wal.wal_object_store_uri
-                      ? 'No WAL SSTs in the main store — the WAL lives in a separate object store, which this dashboard does not list.'
-                      : 'No WAL SSTs (all garbage-collected, or nothing written yet).'}
-                  </span>
-                ) : (
-                  <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="text-left text-xs font-semibold uppercase tracking-wider text-ink-5">
-                        <th className="pb-2 pr-4">ID</th>
-                        <th className="pb-2 pr-4">Size</th>
-                        <th className="pb-2 pr-4">Written</th>
-                        <th className="pb-2">Status</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {wal.entries.map((e) => {
-                        const unreplayed = e.id > wal.replay_after_wal_id
-                        return (
-                          <tr
-                            key={e.id}
-                            onClick={() =>
-                              setSelected(selected === e.id ? null : e.id)
-                            }
-                            className={`cursor-pointer border-t border-ink-7/50 hover:bg-surface-2 ${
-                              unreplayed ? 'bg-accent-low/40' : ''
-                            } ${selected === e.id ? 'bg-surface-2' : ''}`}
-                          >
-                            <td className="py-1.5 pr-4 font-mono text-xs">
-                              #{e.id}
-                            </td>
-                            <td className="py-1.5 pr-4">
-                              {formatBytes(e.size_bytes)}
-                            </td>
-                            <td
-                              className="py-1.5 pr-4 text-ink-3"
-                              title={formatTime(e.last_modified)}
-                            >
-                              {formatRelative(e.last_modified)}
-                            </td>
-                            <td className="py-1.5">
-                              {unreplayed ? (
-                                <span className="font-medium text-ink-1">
-                                  un-replayed
-                                </span>
-                              ) : (
-                                <span className="text-ink-5">replayed</span>
-                              )}
-                            </td>
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
-                  {wal.entries.length < wal.total_count &&
-                    (limit < WAL_LIMIT_MAX ? (
-                      <button
-                        onClick={() =>
-                          setLimit((l) => Math.min(l + 500, WAL_LIMIT_MAX))
-                        }
-                        className="mt-3 text-sm text-accent hover:text-accent-high"
-                      >
-                        Show more ({wal.entries.length.toLocaleString()} of{' '}
-                        {wal.total_count.toLocaleString()})
-                      </button>
-                    ) : (
-                      <p className="mt-3 text-xs text-ink-5">
-                        Showing the newest {wal.entries.length.toLocaleString()}{' '}
-                        of {wal.total_count.toLocaleString()} WAL SSTs.
-                      </p>
-                    ))}
-                  </div>
-                )}
-              </Panel>
-              {selected !== null &&
-                (() => {
-                  const entry = wal.entries.find((e) => e.id === selected)
-                  return entry ? (
-                    <WalSstDrawer
-                      entry={entry}
-                      replayAfterWalId={wal.replay_after_wal_id}
-                      onClose={() => setSelected(null)}
-                    />
-                  ) : null
-                })()}
-            </div>
-          )
-        }}
+        {(wal) => wal.wal_object_store_uri ? (
+          <section className={`${card} mt-5 p-4 text-sm`}>
+            The WAL is in a separate object store. Outcrop can only list files in the main store.
+            <p className="mt-2 font-mono text-xs break-all text-ink-4">{wal.wal_object_store_uri}</p>
+          </section>
+        ) : wal.total_count === 0 ? (
+          <section className={`${card} mt-5 p-4 text-sm text-ink-4`}>
+            No WAL files are currently stored. They may have been garbage-collected, or no writes have occurred yet.
+          </section>
+        ) : <WalView wal={wal} />}
       </QueryGate>
+    </div>
+  )
+}
+
+function WalView({ wal }: { wal: WalDto }) {
+  const [seconds, setSeconds] = useState(180)
+  const stats = wal.write_stats.find((s) => s.seconds === seconds) ?? wal.write_stats[0]
+  const [position, setPosition] = useState<WalPosition>({})
+  const [now, setNow] = useState(Date.now)
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  const select = useCallback((id: number) => {
+    const index = wal.entries.findIndex((file) => file.id === id)
+    if (index >= 0) setPosition({ anchor: wal.entries[Math.max(0, index - 2)].id, open: id })
+  }, [wal.entries])
+  const rate = stats.bytes / stats.seconds
+  const frequency = stats.count === stats.seconds ? '1 file/s' : `${(stats.count / stats.seconds).toFixed(2)} files/s`
+  return (
+    <div className="mt-5 space-y-4 tabular-nums">
+      <section className={card} aria-label="WAL activity">
+        <dl className="grid grid-cols-2 gap-y-3 p-3.5 sm:grid-cols-3 sm:px-5 sm:py-4">
+          <Metric
+            label="Replay on restart"
+            icon="M3 11a9 9 0 1 1 2 7M3 5v6h6M12 7v5l3 2"
+            value={formatBytes(wal.replay_bytes)}
+            detail={count(wal.replay_count) + (wal.oldest_replay_at ? ` · oldest ${walAge(wal.oldest_replay_at, now)}` : '')}
+            primary
+          />
+          <Metric
+            label="WAL write rate"
+            icon="M2 12h5l3-9 4 18 3-9h5"
+            value={rate > 0 && rate < 0.1 ? '<0.1 B/s' : formatBytes(Number(rate.toFixed(1))) + '/s'}
+            detail={`${frequency} · ${rangeLabel(stats.seconds)} avg`}
+          />
+          <Metric
+            label="Retained WAL"
+            icon="M4 5.5a8 3 0 1 1 16 0 8 3 0 1 1-16 0v13c0 4 16 4 16 0v-13M4 12c0 4 16 4 16 0"
+            value={formatBytes(wal.total_bytes)}
+            detail={`${count(wal.total_count)} · main store`}
+          />
+        </dl>
+        <div className="border-t border-ink-7 px-3.5 py-3 sm:px-5 sm:py-4">
+          <div className="flex flex-wrap items-center justify-between gap-1">
+            <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">WAL file sizes</h2>
+            <SegmentedControl
+              label="WAL time range"
+              options={wal.write_stats.map((s) => s.seconds)}
+              value={stats.seconds}
+              format={rangeLabel}
+              onChange={setSeconds}
+            />
+          </div>
+          <WalChart wal={wal} stats={stats} onSelect={select} />
+          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3 sm:gap-x-4 sm:text-xs">
+            <span className="inline-flex items-center gap-1.5">
+              <i className="size-2 rounded-xs bg-ink-5/85 sm:size-2.5" />In LSM
+            </span>
+            <span className="inline-flex items-center gap-1.5">
+              <i className="size-2 rounded-xs bg-accent sm:size-2.5" />To replay
+            </span>
+            {wal.last_write_at && (
+              <span className="ml-auto inline-flex items-center gap-1.5 text-ink-4">
+                <svg className="hidden sm:block" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+                  <circle cx="12" cy="12" r="9" /><path d="M12 6v6l4 2" />
+                </svg>
+                Last write {walAge(wal.last_write_at, now)}
+              </span>
+            )}
+          </div>
+        </div>
+      </section>
+      <section className={card} aria-label="WAL files">
+        <WalFiles wal={wal} now={now} position={position} onChange={setPosition} />
+      </section>
+    </div>
+  )
+}
+
+function Metric({ label, icon, value, detail, primary }: {
+  label: string
+  icon: string
+  value: string
+  detail: string
+  primary?: boolean
+}) {
+  const [amount, unit] = value.split(' ')
+  return (
+    <div className={primary
+      ? 'max-sm:col-span-2 max-sm:grid max-sm:grid-cols-[1fr_auto] max-sm:items-center max-sm:gap-x-2 max-sm:border-b max-sm:border-ink-7 max-sm:pb-3'
+      : 'border-ink-7 last:border-l last:pl-3 sm:border-l sm:pl-5 sm:last:pl-5'}
+    >
+      <dt className="flex items-center gap-1.5 text-xs font-medium text-ink-3">
+        <svg className="max-[360px]:hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+          <path d={icon} />
+        </svg>
+        {label}
+      </dt>
+      <dd className={`mt-1 flex flex-wrap items-baseline gap-x-1 text-[22px] leading-tight font-semibold tracking-tight sm:text-[27px] ${
+        primary ? 'text-accent-high max-sm:col-start-2 max-sm:row-span-2 max-sm:row-start-1 max-sm:mt-0 max-sm:text-2xl' : 'text-ink-1'
+      }`}>
+        {amount}<span className="text-[13px] font-medium sm:text-[15px]">{unit}</span>
+      </dd>
+      <dd className="mt-0.5 text-[11px] leading-4 text-ink-4 max-[360px]:text-[10px] sm:text-xs">{detail}</dd>
     </div>
   )
 }

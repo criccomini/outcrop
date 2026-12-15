@@ -46,8 +46,8 @@ const intervals = [
   ...[1, 2, 7, 14, 30, 90, 180, 365].map((n) => n * DAY),
 ]
 
-function clockLabels(start: number, end: number, width: number) {
-  const desired = (end - start) / Math.max(1, Math.floor(width / 74))
+export function clockLabels(start: number, end: number, width: number, spacing = 74) {
+  const desired = (end - start) / Math.max(1, Math.floor(width / spacing))
   const step = intervals.find((n) => n >= desired) ?? Math.ceil(desired / DAY) * DAY
   const options: Intl.DateTimeFormatOptions = { hour: 'numeric', minute: '2-digit' }
   if (step < MINUTE) options.second = '2-digit'
