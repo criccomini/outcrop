@@ -4,8 +4,10 @@ import { useLsmSummary, useManifestIds } from '../api/client'
 import { LsmTreeViz } from '../components/LsmTreeViz'
 import { QueryGate } from '../components/QueryGate'
 import { SstDetailDrawer } from '../components/SstDetailDrawer'
-import { keyText } from '../components/KeyDisplay'
-import { formatTime } from '../lib/format'
+import { ManifestTimeline } from '../components/ManifestTimeline'
+import { TreeSummary } from '../components/TreeSummary'
+import { keyText } from '../lib/range'
+import { formatBytes } from '../lib/format'
 
 export default function Lsm() {
   const [params, setParams] = useSearchParams()
@@ -49,124 +51,66 @@ export default function Lsm() {
     })
   }
 
-  const idList = ids.data ?? []
-  const scrubIdx =
-    manifestId === undefined
-      ? idList.length - 1
-      : idList.findIndex((e) => e.id === manifestId)
-
   return (
     <div>
       <h1 className="text-3xl">LSM Tree</h1>
       <QueryGate query={query}>
-        {(lsm) => {
-          const hasSegments = lsm.segments.length > 0
-          // In a segmented DB the root tree only matters if something
-          // actually landed there (keys without an extractable prefix);
-          // otherwise hide its tab. The server applies the same rule when
-          // no segment is requested, so `segment` says which tab is live.
-          const showRoot = !hasSegments || lsm.root_sst_count > 0
-          const effIdx = segment ?? lsm.segment ?? -1
-          const historical = manifestId !== undefined
-          return (
-            <div className="mt-6 space-y-6">
-              <div className="flex flex-wrap items-center gap-x-6 gap-y-2 text-sm text-ink-4">
-                <span>
-                  As of manifest{' '}
-                  <span className="font-mono">#{lsm.manifest_id}</span>
-                </span>
-                {idList.length > 1 && (
-                  <span className="flex max-w-full items-center gap-3">
-                    <input
-                      type="range"
-                      aria-label="Manifest version"
-                      min={0}
-                      max={idList.length - 1}
-                      value={scrubIdx >= 0 ? scrubIdx : idList.length - 1}
-                      onChange={(e) => {
-                        const idx = Number(e.target.value)
-                        const entry = idList[idx]
-                        if (!entry) return
-                        viewManifest(
-                          idx === idList.length - 1 ? undefined : entry.id,
-                        )
-                      }}
-                      className="w-56 min-w-0 accent-[#b26844]"
-                    />
-                    <span className="shrink-0 text-xs text-ink-5">
-                      #{idList[0]?.id} … #{idList[idList.length - 1]?.id}
-                    </span>
-                  </span>
-                )}
-                {lsm.segment_extractor_name && (
-                  <span className="ml-auto rounded-full border border-ink-6 bg-surface-2 px-2.5 py-0.5 text-xs">
-                    segment extractor:{' '}
-                    <span className="font-mono">
-                      {lsm.segment_extractor_name}
-                    </span>
-                  </span>
-                )}
-              </div>
-
-              {historical && (
-                <div className="flex items-center gap-3 rounded-lg border border-accent/30 bg-accent-low px-4 py-2 text-sm text-accent-high">
-                  <span>
-                    Viewing historical manifest{' '}
-                    <span className="font-mono">#{lsm.manifest_id}</span>
-                    {scrubIdx >= 0 && idList[scrubIdx] && (
-                      <> from {formatTime(idList[scrubIdx].last_modified)}</>
-                    )}{' '}
-                    — polling paused.
-                  </span>
-                  <button
-                    onClick={() => viewManifest(undefined)}
-                    className="rounded-md bg-accent px-2.5 py-0.5 text-xs font-medium text-white transition-colors hover:bg-accent-high"
-                  >
-                    Back to latest
-                  </button>
-                </div>
-              )}
-
-              {hasSegments && (
+        {(lsm) => (
+          <div className="mt-5 space-y-4">
+            <section className="rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm" aria-label="Tree summary">
+              <ManifestTimeline
+                current={lsm.manifest_id}
+                requested={manifestId}
+                ids={ids.data ?? []}
+                onChange={viewManifest}
+              />
+              {lsm.segments.length > 0 && (
                 <div
                   role="group"
                   aria-labelledby="lsm-segment-label"
-                  className="flex flex-wrap items-center gap-1"
+                  className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-ink-7/80 bg-surface-0/60 px-4 py-3"
                 >
-                  <span
-                    id="lsm-segment-label"
-                    className="w-full text-sm font-medium text-ink-3 sm:mr-2 sm:w-auto"
-                  >
-                    Segment (key prefix)
+                  <span id="lsm-segment-label" className="text-xs font-medium text-ink-3">
+                    Segment <span className="font-normal text-ink-4">(key prefix)</span>
                   </span>
-                  {showRoot && (
-                    <SegmentTab
-                      label="root"
-                      active={effIdx === -1}
-                      onClick={() => viewSegment()}
-                    />
+                  <div className="order-last flex w-full flex-wrap gap-1.5 md:order-none md:w-auto">
+                    {lsm.root_sst_count > 0 && (
+                      <SegmentTab
+                        label="root"
+                        count={lsm.root_sst_count}
+                        active={lsm.segment === undefined}
+                        onClick={() => viewSegment()}
+                      />
+                    )}
+                    {lsm.segments.map((seg, i) => (
+                      <SegmentTab
+                        key={seg.prefix.hex}
+                        label={keyText(seg.prefix)}
+                        count={seg.sst_count}
+                        bytes={seg.est_bytes}
+                        active={lsm.segment === i}
+                        onClick={() => viewSegment(i)}
+                      />
+                    ))}
+                  </div>
+                  {lsm.segment_extractor_name && (
+                    <span className="ml-auto break-all text-[11px] text-ink-4">
+                      <span className="max-[22rem]:sr-only">Extractor </span>
+                      <code className="text-ink-3">{lsm.segment_extractor_name}</code>
+                    </span>
                   )}
-                  {lsm.segments.map((seg, i) => (
-                    <SegmentTab
-                      key={seg.prefix.hex}
-                      label={keyText(seg.prefix)}
-                      title={`${seg.sst_count.toLocaleString()} SSTs`}
-                      active={effIdx === i}
-                      onClick={() => viewSegment(i)}
-                    />
-                  ))}
                 </div>
               )}
-
-              <LsmTreeViz
-                key={`${manifestId ?? 'live'}:${lsm.segment ?? 'root'}`}
-                summary={lsm}
-                selected={selected}
-                onSelect={setSelected}
-              />
-            </div>
-          )
-        }}
+              <TreeSummary summary={lsm} />
+            </section>
+            <LsmTreeViz
+              key={`${manifestId ?? 'live'}:${lsm.segment ?? 'root'}`}
+              summary={lsm}
+              selected={selected}
+              onSelect={setSelected}
+            />
+          </div>
+        )}
       </QueryGate>
       {selected && <SstDetailDrawer ulid={selected} onClose={closeDrawer} />}
     </div>
@@ -175,12 +119,14 @@ export default function Lsm() {
 
 function SegmentTab({
   label,
-  title,
+  count,
+  bytes,
   active,
   onClick,
 }: {
   label: string
-  title?: string
+  count: number
+  bytes?: number
   active: boolean
   onClick: () => void
 }) {
@@ -188,14 +134,18 @@ function SegmentTab({
     <button
       onClick={onClick}
       aria-pressed={active}
-      title={title}
-      className={`rounded-md px-3 py-1 font-mono text-xs transition-colors ${
+      aria-label={label}
+      title={`${count.toLocaleString()} SST views${bytes !== undefined ? ' · ' + formatBytes(bytes) : ''}`}
+      className={`flex max-w-full cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs transition-colors max-md:grow max-md:justify-center ${
         active
-          ? 'bg-accent-low text-accent-high'
-          : 'bg-surface-2 text-ink-3 hover:bg-surface-3'
+          ? 'border-accent/50 bg-accent-low text-accent-high'
+          : 'border-ink-7 bg-surface-1 text-ink-3 hover:border-ink-6'
       }`}
     >
-      {label}
+      <code className="truncate font-medium">{label}</code>
+      {bytes !== undefined && (
+        <span className="hidden text-[11px] tabular-nums text-ink-4 min-[72rem]:inline">{formatBytes(bytes)}</span>
+      )}
     </button>
   )
 }

@@ -194,3 +194,72 @@
   -webkit-line-clamp: 2;
   overflow: hidden;
 }
+
+.lsm-metrics dt {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 20px;
+  color: var(--color-ink-4);
+}
+
+.lsm-metrics dd {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  column-gap: 8px;
+  font-size: 20px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+  line-height: 28px;
+  color: var(--color-ink-1);
+}
+
+.lsm-metrics small {
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: normal;
+  line-height: 16px;
+  color: var(--color-ink-4);
+}
+
+@media (width >= 48rem) {
+  .lsm-metrics > div:not(:first-child) { padding-left: clamp(12px, 2vw, 28px); }
+  .lsm-metrics > div:not(:last-child) { padding-right: 8px; }
+}
+
+/* On phones, position the help text inside the full overlap row. */
+@media (width < 48rem) {
+  .lsm-metrics dt .group { position: static; }
+  .lsm-metrics dt .group > span:last-child { max-width: 100%; }
+}
+
+.lsm-timeline {
+  appearance: none;
+  height: 30px;
+  min-width: 0;
+  flex: 1;
+  cursor: pointer;
+  border-radius: 4px;
+  background:
+    linear-gradient(to right, var(--color-accent) var(--position), var(--color-ink-7) var(--position))
+    center / 100% 4px no-repeat;
+}
+
+.lsm-timeline::-webkit-slider-thumb {
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border: 2px solid white;
+  border-radius: 50%;
+  background: var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-accent), var(--shadow-sm);
+}
+
+.lsm-timeline::-moz-range-thumb {
+  width: 10px;
+  height: 10px;
+  border: 2px solid white;
+  border-radius: 50%;
+  background: var(--color-accent);
+  box-shadow: 0 0 0 1px var(--color-accent), var(--shadow-sm);
+}
