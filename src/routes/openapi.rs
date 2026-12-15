@@ -135,6 +135,7 @@ mod tests {
             "KeyDto",
             "CompactionWorkerDto",
             "CompactionInputDto",
+            "CompactionPublicationDto",
             "SubcompactionDto",
             "WalSstDto",
         ] {
@@ -151,7 +152,13 @@ mod tests {
         let required = job["required"].as_array().unwrap();
         assert!(fields.contains_key("worker"));
         assert!(!required.iter().any(|v| v == "worker"));
+        assert!(fields.contains_key("publication"));
+        assert!(!required.iter().any(|v| v == "publication"));
         assert!(required.iter().any(|v| v == "subcompactions"));
         assert_eq!(fields["subcompactions"]["type"], "array");
+        let list_params = paths["/api/dbs/{db}/compactions"]["get"]["parameters"]
+            .as_array()
+            .unwrap();
+        assert!(list_params.iter().any(|p| p["name"] == "progress"));
     }
 }

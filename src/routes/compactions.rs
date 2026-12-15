@@ -500,4 +500,199 @@ mod tests {
         assert!(matches!(get(None).await, Err(ApiError::NotFound(_))));
         assert_eq!(get(Some(version + 1)).await.unwrap().0.id, id);
     }
+
+    #[tokio::test]
+    async fn list_progress_checks_only_newest_unranged_version_without_mutating_cache() {
+        use slatedb::config::{CompactionWorkerOptions, CompactorOptions, Settings};
+        use slatedb::object_store::path::Path as ObjPath;
+        use slatedb::object_store::ObjectStoreExt;
+
+        let store = Arc::new(InMemory::new());
+        let db = slatedb::Db::builder("db", store.clone())
+            .with_settings(Settings {
+                manifest_poll_interval: Duration::from_millis(10),
+                compactor_options: Some(CompactorOptions {
+                    poll_interval: Duration::from_millis(10),
+                    commit_compacted_interval: Duration::from_millis(10),
+                    worker: Some(CompactionWorkerOptions {
+                        compactions_poll_interval: Duration::from_millis(10),
+                        ..CompactionWorkerOptions::default()
+                    }),
+                    ..CompactorOptions::default()
+                }),
+                ..Settings::default()
+            })
+            .build()
+            .await
+            .unwrap();
+        for i in 0..4u8 {
+            db.put([i], b"1").await.unwrap();
+            db.flush_with_options(FlushOptions {
+                flush_type: FlushType::MemTable,
+            })
+            .await
+            .unwrap();
+        }
+        let state = Arc::new(AppState::new(
+            "db".into(),
+            "memory".into(),
+            store.clone(),
+            Duration::from_secs(60),
+        ));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let m = state.admin.read_manifest(None).await.unwrap().unwrap();
+            if !m.compacted().is_empty() {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "compaction timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        db.close().await.unwrap();
+        let manifest = state.admin.read_manifest(None).await.unwrap().unwrap();
+        let run = &manifest.compacted()[0];
+        let dest = run.id;
+        let published_ulid = run.sst_views()[0].sst.id.value().to_string();
+        let unpublished_ulid = Ulid::new().to_string();
+
+        let make_job = |dest: u32, segment: Option<crate::dto::KeyDto>| CompactionDto {
+            id: Ulid::new().to_string(),
+            status: "running".into(),
+            active: true,
+            is_drain: false,
+            segment,
+            sources: vec![SourceDto {
+                kind: "sorted_run".into(),
+                id: dest.to_string(),
+            }],
+            destination: Some(dest),
+            bytes_processed: 0,
+            output_ssts: vec![],
+            worker: None,
+            subcompactions: vec![crate::dto::SubcompactionDto {
+                index: 0,
+                output_ssts: vec![
+                    crate::dto::OutputSstDto {
+                        ulid: published_ulid.clone(),
+                        est_bytes: 100,
+                    },
+                    crate::dto::OutputSstDto {
+                        ulid: unpublished_ulid.clone(),
+                        est_bytes: 100,
+                    },
+                ],
+            }],
+            publication: None,
+        };
+
+        // Seed two synthetic versions above the real ones so the listing
+        // resolves them from the immutable cache without decoding flatbuffers.
+        let base_id = state.compactions(None, None, 1).await.unwrap()[0].id + 10;
+        let state = Arc::new(AppState::new(
+            "db".into(),
+            "memory".into(),
+            store.clone(),
+            Duration::from_secs(60),
+        ));
+        for id in [base_id, base_id + 1] {
+            store
+                .put(
+                    &ObjPath::from(format!("db/compactions/{id:020}.compactions")),
+                    slatedb::bytes::Bytes::from_static(b"x").into(),
+                )
+                .await
+                .unwrap();
+            state.cache_compactions_version(VersionedCompactionsDto {
+                id,
+                last_modified: None,
+                compactor_epoch: 1,
+                compactions: vec![
+                    make_job(dest, None),
+                    make_job(dest + 99, None),
+                    make_job(dest, Some(crate::convert::key_dto(b"missing/"))),
+                ],
+            });
+        }
+
+        let plain = list(
+            DbState(state.clone()),
+            Query(ListParams {
+                start: None,
+                end: None,
+                limit: Some(2),
+                progress: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(plain.len(), 2);
+        assert!(plain[0].compactions.iter().all(|j| j.publication.is_none()));
+
+        let with_progress = list(
+            DbState(state.clone()),
+            Query(ListParams {
+                start: None,
+                end: None,
+                limit: Some(2),
+                progress: Some(true),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let pub_info = with_progress[0].compactions[0]
+            .publication
+            .as_ref()
+            .expect("newest running job targeting the live run should have publication");
+        assert_eq!(pub_info.manifest_id, manifest.id());
+        assert_eq!(pub_info.sst_ulids, vec![published_ulid]);
+        // Missing destination run and missing segment omit publication cleanly.
+        assert!(with_progress[0].compactions[1].publication.is_none());
+        assert!(with_progress[0].compactions[2].publication.is_none());
+        // Older snapshot is never checked against the live manifest.
+        assert!(with_progress[1]
+            .compactions
+            .iter()
+            .all(|j| j.publication.is_none()));
+
+        // Historical ranges ignore progress=true.
+        let ranged = list(
+            DbState(state.clone()),
+            Query(ListParams {
+                start: Some(base_id),
+                end: Some(base_id + 1),
+                limit: Some(2),
+                progress: Some(true),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(ranged[0]
+            .compactions
+            .iter()
+            .all(|j| j.publication.is_none()));
+
+        // Immutable cache entry must stay free of live publication annotations.
+        let plain_again = list(
+            DbState(state),
+            Query(ListParams {
+                start: None,
+                end: None,
+                limit: Some(2),
+                progress: None,
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert!(plain_again[0]
+            .compactions
+            .iter()
+            .all(|j| j.publication.is_none()));
+    }
 }

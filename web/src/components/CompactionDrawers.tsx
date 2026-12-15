@@ -127,7 +127,7 @@ export function JobDrawer({ row, history, runVersion, onOpen, onClose }: {
       <div className="mt-2 flex justify-between text-xs text-ink-4">
         <span>Estimated input</span><EstimatedInput row={row} />
       </div>
-      <ProgressHistory row={row} runVersion={runVersion} />
+      <ProgressHistory key={runVersion ?? 'latest'} row={row} runVersion={runVersion} />
       <ConcurrentExecution runs={workerRuns(history)} jobId={job.id} runVersion={runVersion} onOpen={onOpen} />
       <div className="mt-4 mb-1 flex items-baseline justify-between gap-2">
         <h4 className="text-sm font-semibold">Status history</h4>

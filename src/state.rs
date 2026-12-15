@@ -867,6 +867,11 @@ impl AppState {
             .await
     }
 
+    #[cfg(test)]
+    pub(crate) fn cache_compactions_version(&self, dto: VersionedCompactionsDto) {
+        self.compactions_by_id.put(dto.id, Arc::new(dto));
+    }
+
     /// Manifest by id, served from the immutable LRU when possible.
     /// Returns None if the manifest does not exist (e.g. GC'd).
     pub async fn manifest_by_id(

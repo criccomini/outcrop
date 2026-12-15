@@ -54,8 +54,8 @@ function SubcompactionBars({ output }: { output: OutputSample }) {
             <span className="bg-teal-700" style={{ width: 100 * range.published / max + '%' }} />
             <span className="bg-accent" style={{ width: 100 * (range.count - range.published) / max + '%' }} />
           </span>
-          <span className="min-w-14 text-right">{files(range.count)}</span>
-          <span className="min-w-16 text-right text-ink-4">{formatBytes(range.bytes)}</span>
+          <span className="min-w-14 whitespace-nowrap text-right">{files(range.count)}</span>
+          <span className="min-w-16 whitespace-nowrap text-right text-ink-4">{formatBytes(range.bytes)}</span>
         </div>
       ))}
     </div>
@@ -94,11 +94,16 @@ export function ProgressHistory({ row, runVersion }: { row: JobHistory; runVersi
               <input type="range" min={0} max={samples.length - 1} value={index}
                 aria-label="Inspect incremental output by version" aria-valuetext={sampleLabel(selected)}
                 className="absolute inset-0 size-full cursor-crosshair opacity-0"
-                onChange={e => setVersion(samples[e.target.valueAsNumber].version)}
+                onChange={e => {
+                  const next = e.target.valueAsNumber
+                  setVersion(next >= samples.length - 1 ? undefined : samples[next]?.version)
+                }}
                 onPointerMove={e => {
                   if (e.pointerType !== 'mouse' || e.buttons) return
                   const rect = e.currentTarget.getBoundingClientRect()
-                  setVersion(samples[Math.round((e.clientX - rect.left) / rect.width * (samples.length - 1))]?.version)
+                  if (!rect.width) return
+                  const next = Math.max(0, Math.min(samples.length - 1, Math.round((e.clientX - rect.left) / rect.width * (samples.length - 1))))
+                  setVersion(next >= samples.length - 1 ? undefined : samples[next].version)
                 }} />
             </div>
             <div className="mt-0.5 flex justify-between font-mono text-[10px] text-ink-4">

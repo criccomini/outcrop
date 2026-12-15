@@ -52,8 +52,9 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, highlight
   const position = (ms: number) => Math.max(0, Math.min(100, (ms - start) / (end - start) * 100))
   const phases: Phase[] = ['submitted', 'scheduled', 'running', 'commit']
   if (lanes.some(l => l.bars.some(b => b.row.job.status === 'failed'))) phases.push('failed')
-  const hasOutput = lanes.some(l => l.bars.some(b => b.intervals.some(i =>
-    i.end > Math.max(start, i.start) && i.progress.some(s => s.bytes > 0))))
+  const hasVisibleOutput = (i: JobBar['intervals'][number]) =>
+    i.end > Math.max(start, i.start) && i.progress.some(s => s.bytes > 0)
+  const hasOutput = lanes.some(l => l.bars.some(b => b.intervals.some(hasVisibleOutput)))
   const ticks = seconds === 10 ? 5 : 6
   const mobileTicks = seconds === 10 ? [0, 2, 5] : [0, 2, 4, 6]
   const wide = byWorker || lanes.some(l => l.label.length > 5)
@@ -168,19 +169,22 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, highlight
                           )}
                           {/* Weight phases by visible duration. Reserve a sliver for subpixel
                               transitions without extending the job or covering the next phase. */}
-                          {intervals.map((i, index) => (
-                            <span key={i.version} className={`relative h-3.5 basis-0 overflow-hidden ${index === 0 ? 'rounded-l-sm' : ''} ${index === intervals.length - 1 ? 'rounded-r-sm' : ''} ${color[i.phase]} ${i.live && !paused && !i.progress.at(-1)?.count ? 'motion-safe:animate-pulse' : ''}`}
-                              style={{
-                                flexGrow: right > left ? i.end - Math.max(i.start, start) : 1,
-                                minWidth: `min(2px, ${50 / intervals.length}%)`,
-                              }}>
-                              {i.progress.length > 0 && i.end > i.start && (
-                                <span className="absolute inset-px text-white">
-                                  <OutputSparkline samples={i.progress} window={{ start: Math.max(start, i.start), end: i.end }} />
-                                </span>
-                              )}
-                            </span>
-                          ))}
+                          {intervals.map((i, index) => {
+                            const sparkline = hasVisibleOutput(i)
+                            return (
+                              <span key={i.version} className={`relative h-3.5 basis-0 overflow-hidden ${index === 0 ? 'rounded-l-sm' : ''} ${index === intervals.length - 1 ? 'rounded-r-sm' : ''} ${color[i.phase]} ${i.live && !paused && !sparkline ? 'motion-safe:animate-pulse' : ''}`}
+                                style={{
+                                  flexGrow: right > left ? i.end - Math.max(i.start, start) : 1,
+                                  minWidth: `min(2px, ${50 / intervals.length}%)`,
+                                }}>
+                                {sparkline && (
+                                  <span className="absolute inset-px text-white">
+                                    <OutputSparkline samples={i.progress} window={{ start: Math.max(start, i.start), end: i.end }} />
+                                  </span>
+                                )}
+                              </span>
+                            )
+                          })}
                         </button>
                         {hover?.key === key && <JobTooltip bar={bar} button={hover.button} center={(left + right) / 2} />}
                       </div>
