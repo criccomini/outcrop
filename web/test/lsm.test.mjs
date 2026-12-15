@@ -1,10 +1,20 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { layoutLevels } from '../src/lib/lsm.ts'
-import { formatEffectiveRange } from '../src/lib/range.ts'
+import { formatEffectiveRange, sharedKeyPrefix } from '../src/lib/range.ts'
 
 const key = (hex) => ({ hex })
 const edges = ['00', '20', '40', '60', '80'].map(key)
+
+test('key span highlights differences without splitting a character or hex byte', () => {
+  const text = (utf8) => ({ utf8, hex: Buffer.from(utf8).toString('hex') })
+  assert.equal(sharedKeyPrefix(text('t00/user:00000000'), text('t00/user:67087624')), 't00/user:')
+  assert.equal(sharedKeyPrefix(text('a/🐬'), text('a/🐵')), 'a/')
+  assert.equal(sharedKeyPrefix(key('ff11'), key('ff12')), '0xff')
+  assert.equal(sharedKeyPrefix(text('0xff'), key('ff12')), '')
+  assert.equal(sharedKeyPrefix(key(''), key('ff')), '')
+  assert.equal(sharedKeyPrefix(text('one'), text('one')), '')
+})
 
 function sst(id, start, end) {
   return { ulid: id, view_id: id, est_bytes: 100, first_key: key(start), last_key: key(end) }
