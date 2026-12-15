@@ -61,7 +61,15 @@ Everything is one binary, and DBs are **auto-discovered**: the dashboard
 walks the configured object store(s) and detects a SlateDB wherever a
 prefix has a `manifest/` directory with manifest files in it. The fleet
 page lists every discovered DB. Dashboard URLs use `/db/{store}/{path}`,
-for example `/db/default/teams/a/demo`.
+for example `/db/default/teams/a/demo`. The fleet links add `?overview`
+when a DB sits at the store root or its name ends in a dashboard route.
+For example, `/db/default` lists the store's DBs, `/db/default?overview`
+opens its root DB, and `/db/default/teams/wal?overview` opens the DB
+named `teams/wal`.
+
+For a shallow clone, include its parent DBs in discovery on the same
+store to inspect and search inherited SSTs. The dashboard only follows
+references to discovered parents.
 
 ```sh
 # Single store from ambient env vars (exactly like slatedb-cli); scans the
@@ -112,8 +120,9 @@ Serve flags:
 - `--listen ADDR` (default `127.0.0.1:8333`)
 - `--cache-ttl-secs N` (default 5): object-store reads of mutable state
   are cached and shared across viewers, so polling cost stays bounded
-- `--scan-depth N` (default 4), `--scan-ttl-secs N` (default 60): DB
-  discovery
+- `--scan-depth N` (default 4), `--scan-ttl-secs N` (default 60) control
+  discovery. Known DBs stay available while a scan runs. Up to eight
+  roots are scanned concurrently, with a two-minute timeout per root.
 - `--api-only`, or `--ui-only --api-url URL`: split deployments
 - `--cors-allow-origin ORIGIN` (repeatable)
 
@@ -126,9 +135,12 @@ handles auth, or at least bind only to a trusted network.
 
 Everything the UI shows comes from a JSON API you can use directly:
 
-- `GET /api/dbs`: discovered databases; per-DB resources live under
+- `GET /api/dbs` lists discovered databases. Per-DB resources live under
   `/api/dbs/{db}/…` where `{db}` is the id `{store}:{path}` as a single
-  path segment (percent-encode any slashes in the path).
+  path segment (percent-encode any slashes in the path). The root DB
+  has an empty path, for example `default:`. Use `GET /api/dbs?rescan=1`
+  to request a fresh scan. Concurrent scans share a single walk and
+  repeat manual requests reuse the result for 10 seconds.
 - `GET /api/openapi.json`: OpenAPI 3.1 document covering every endpoint
   and schema. Run `outcrop openapi` to print the same JSON offline.
 - `GET /api/docs`: interactive API reference rendering that spec (the
