@@ -24,9 +24,32 @@ test('one job, one bar, first observed transition times, no duration from repeat
   assert.equal(bar.row.version, 6)
   assert.equal(bar.row.live, false)
   assert.deepEqual(bar.intervals.map(i => [i.phase, i.start, i.end]), [
-    ['queued', 0, 1892], ['running', 1892, 1907], ['commit', 1907, 2646],
+    ['submitted', 0, 6], ['scheduled', 6, 1892], ['running', 1892, 1907], ['commit', 1907, 2646],
   ])
   assert.equal(runs[0].queued, 1892)
+})
+
+test('a same-millisecond handoff keeps both phases and the total wait for each attempt', () => {
+  const { lanes, runs } = chart(
+    v(1, 10, job('a', 'submitted')), v(2, 10, job('a', 'scheduled')),
+    v(3, 20, job('a', 'scheduled')), v(4, 50, job('a', 'running')),
+    v(5, 60, job('a', 'scheduled')), v(6, 63, job('a', 'running')),
+  )
+  const [bar] = lanes[0].bars
+  assert.deepEqual(bar.intervals.map(i => [i.phase, i.version, i.start, i.end]), [
+    ['submitted', 1, 10, 10], ['scheduled', 2, 10, 50], ['running', 4, 50, 60],
+    ['scheduled', 5, 60, 63], ['running', 6, 63, 15_000],
+  ])
+  assert.deepEqual(runs.map(r => r.queued), [40, 3])
+})
+
+test('a gap drops the earlier wait and a clipped window preserves the observed queue time', () => {
+  const rows = jobHistory([
+    v(5, 12_000, job('a', 'running')), v(4, 4000, job('a', 'scheduled')),
+    v(2, 3000, job('a', 'submitted')), v(1, 1000, job('a', 'submitted')),
+  ])
+  const { runs } = compactionTimeline(rows, 10, 19_000)
+  assert.equal(runs[0].queued, 8000)
 })
 
 test('live jobs reach now, disappeared workers stop at last observation with no inferred completion', () => {

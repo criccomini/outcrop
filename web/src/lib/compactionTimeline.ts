@@ -77,12 +77,12 @@ export function jobHistory(versions: VersionedCompactionsDto[]): JobHistory[] {
     || b.version - a.version || a.job.id.localeCompare(b.job.id))
 }
 
-export type Phase = 'queued' | 'running' | 'commit' | 'failed'
+export type Phase = 'submitted' | 'scheduled' | 'running' | 'commit' | 'failed'
 export interface Interval {
+  version: number
   phase: Phase
   start: number
   end: number
-  queued?: number
   live: boolean
 }
 
@@ -103,15 +103,16 @@ export interface Lane {
 
 export interface WorkerRun extends Interval {
   row: JobHistory
+  queued?: number
 }
 
 function phaseOf(status: string): Phase | undefined {
   switch (status) {
     case 'submitted':
-    case 'scheduled': return 'queued'
-    case 'running': return 'running'
+    case 'scheduled':
+    case 'running':
+    case 'failed': return status
     case 'compacted': return 'commit'
-    case 'failed': return 'failed'
   }
 }
 
@@ -130,14 +131,7 @@ function jobBars(row: JobHistory, now: number) {
       bars.push(bar)
     }
     bar.end = end
-    const prev = bar.intervals.at(-1)
-    if (prev?.phase === phase) {
-      prev.end = end
-      prev.live = live
-    } else {
-      const queued = prev?.phase === 'queued' ? prev.end - prev.start : undefined
-      bar.intervals.push({ phase, start: step.at, end, queued, live })
-    }
+    bar.intervals.push({ version: step.version, phase, start: step.at, end, live })
   }
   return bars
 }
@@ -159,8 +153,15 @@ export function compactionTimeline(rows: JobHistory[], seconds: number, now: num
       lanes.set(row.segmentId, lane)
     }
     lane.bars.push(bar)
+    // Both waiting phases count toward the queue time for this attempt.
+    let queued: number | undefined
     for (const part of bar.intervals) {
-      if (part.phase === 'running' && part.end >= start) runs.push({ ...part, row })
+      if (part.phase === 'submitted' || part.phase === 'scheduled') {
+        queued = (queued ?? 0) + (part.end - part.start)
+        continue
+      }
+      if (part.phase === 'running' && part.end >= start) runs.push({ ...part, row, queued })
+      queued = undefined
     }
   }
   for (const lane of lanes.values()) {

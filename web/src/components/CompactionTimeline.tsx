@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useLayoutEffect, useRef, useState } from 'react'
 import {
   compactionTimeline, destination, elapsed, inputs, preciseClock, workerGroup,
   type JobBar, type JobHistory, type Phase, type WorkerRun,
@@ -10,8 +10,8 @@ import { SegmentedControl } from './SegmentedControl'
 const clock = new Intl.DateTimeFormat(undefined, {
   hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
 })
-const labels = { queued: 'Queued', running: 'Running', commit: 'Awaiting commit', failed: 'Failed' }
-const color = { queued: 'bg-ink-6', running: 'bg-accent', commit: 'bg-teal-700', failed: 'bg-rose-600' }
+const labels = { submitted: 'Submitted', scheduled: 'Scheduled', running: 'Running', commit: 'Awaiting commit', failed: 'Failed' }
+const color = { submitted: 'bg-ink-4', scheduled: 'bg-ink-6', running: 'bg-accent', commit: 'bg-teal-700', failed: 'bg-rose-600' }
 const grid = 'grid grid-cols-[2rem_3.75rem_3.25rem_minmax(0,1fr)] items-center gap-x-1.5 max-sm:pr-7 sm:grid-cols-[5rem_6rem_5rem_minmax(0,1fr)] sm:gap-x-3'
 
 interface Actions {
@@ -25,11 +25,11 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
 }) {
   const [seconds, setSeconds] = useState(30)
   const [selected, setSelected] = useState<number>()
-  const [hover, setHover] = useState<string>()
+  const [hover, setHover] = useState<{ key: string; button: HTMLButtonElement }>()
   const { start, end, hasHistory, lanes, runs, times } = compactionTimeline(rows, seconds, now)
   const at = selected !== undefined && times.includes(selected) ? selected : times.at(-1)
   const position = (ms: number) => Math.max(0, Math.min(100, (ms - start) / (end - start) * 100))
-  const phases: Phase[] = ['queued', 'running', 'commit']
+  const phases: Phase[] = ['submitted', 'scheduled', 'running', 'commit']
   if (lanes.some(l => l.bars.some(b => b.row.job.status === 'failed'))) phases.push('failed')
   const ticks = seconds === 10 ? 5 : 6
   const mobileTicks = seconds === 10 ? [0, 2, 5] : [0, 2, 4, 6]
@@ -64,9 +64,9 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
         <p className="py-6 text-sm text-ink-4">No timed job transitions in the retained versions.</p>
       ) : (
         <>
-          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-4 sm:gap-x-5 sm:text-xs">
+          <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10px] text-ink-4 min-[410px]:text-[11px] sm:gap-x-5 sm:text-xs">
             {phases.map(phase => (
-              <span key={phase} className="inline-flex items-center gap-1.5">
+              <span key={phase} className="inline-flex items-center gap-1 sm:gap-1.5">
                 <i className={`size-2 rounded-xs sm:size-2.5 ${color[phase]}`} />{labels[phase]}
               </span>
             ))}
@@ -105,32 +105,36 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
                     const key = id + '-' + bar.start
                     const left = position(bar.start)
                     const right = position(bar.end)
-                    const run = bar.intervals.filter(i => i.phase === 'running' && i.end >= start).at(-1)
-                    const show = () => { setHover(key); actions.onHighlight(id) }
+                    const intervals = bar.intervals.filter(i => i.end >= start)
+                    const run = intervals.filter(i => i.phase === 'running').at(-1)
+                    const show = (button: HTMLButtonElement) => { setHover({ key, button }); actions.onHighlight(id) }
                     const hide = () => { setHover(undefined); actions.onHighlight() }
                     return (
                       <div key={key}>
                         <button
-                          aria-label={`${row.segment} · ${inputs(row.job)} to ${destination(row.job)} · ${row.job.status}`}
+                          aria-label={`Job ${id} · ${row.segment} · ${inputs(row.job)} to ${destination(row.job)} · ${row.job.status}`}
+                          aria-describedby={hover?.key === key ? 'compaction-job-tooltip' : undefined}
                           aria-pressed={run ? at === run.start : undefined}
                           aria-haspopup={run ? undefined : 'dialog'}
-                          className={`absolute h-[26px] min-w-1 cursor-pointer rounded-sm focus-visible:outline-accent ${id === actions.highlight ? 'ring-1 ring-accent' : ''}`}
+                          className={`absolute flex h-[26px] min-w-1 cursor-pointer items-center rounded-sm focus-visible:outline-accent ${id === actions.highlight ? 'ring-1 ring-accent' : ''}`}
                           style={{ top: 6 + bar.track * 26, left: `min(${left}%, 100% - 4px)`, width: right - left + '%' }}
                           onClick={() => { hide(); if (run) setSelected(run.start); else actions.onOpen(row) }}
-                          onPointerEnter={e => { if (e.pointerType === 'mouse') show() }}
+                          onPointerEnter={e => { if (e.pointerType === 'mouse') show(e.currentTarget) }}
                           onPointerLeave={hide} onBlur={hide}
-                          onFocus={e => { if (e.target.matches(':focus-visible')) show() }}
+                          onFocus={e => { if (e.target.matches(':focus-visible')) show(e.currentTarget) }}
                           onKeyDown={e => { if (e.key === 'Escape') hide() }}
                         >
-                          {bar.intervals.filter(i => i.end >= start).map((i, k) => {
-                            const x = position(i.start)
-                            const span = right - left
-                            const selectedQueue = i.phase === 'queued' && run && run.start === at
-                            return <span key={k} className={`absolute top-1.5 h-3.5 min-w-[2px] first:rounded-l last:rounded-r ${selectedQueue ? 'bg-ink-5/65' : color[i.phase]} ${i.phase === 'running' ? 'z-[1]' : ''}`}
-                              style={{ left: `min(${span ? (x - left) / span * 100 : 0}%, 100% - 2px)`, width: (span ? (position(i.end) - x) / span * 100 : 100) + '%' }} />
-                          })}
+                          {/* Weight phases by visible duration. Reserve a sliver for subpixel
+                              transitions without extending the job or covering the next phase. */}
+                          {intervals.map(i => (
+                            <span key={i.version} className={`h-3.5 basis-0 first:rounded-l-sm last:rounded-r-sm ${color[i.phase]}`}
+                              style={{
+                                flexGrow: right > left ? i.end - Math.max(i.start, start) : 1,
+                                minWidth: `min(2px, ${50 / intervals.length}%)`,
+                              }} />
+                          ))}
                         </button>
-                        {hover === key && <JobTooltip bar={bar} center={(left + right) / 2} />}
+                        {hover?.key === key && <JobTooltip bar={bar} button={hover.button} center={(left + right) / 2} />}
                       </div>
                     )
                   })}
@@ -152,22 +156,59 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
   )
 }
 
-function JobTooltip({ bar, center }: { bar: JobBar; center: number }) {
+function JobTooltip({ bar, button, center }: { bar: JobBar; button: HTMLButtonElement; center: number }) {
+  const ref = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const card = ref.current!
+    const position = () => {
+      const rect = button.getBoundingClientRect()
+      const above = rect.top - 56 // Leave room for the sticky page header.
+      const below = window.innerHeight - rect.bottom
+      const offset = above < card.offsetHeight + 6 && below > above ? button.offsetHeight + 6 : -card.offsetHeight - 6
+      card.style.top = button.offsetTop + offset + 'px'
+    }
+    position()
+    window.addEventListener('scroll', position, true)
+    window.addEventListener('resize', position)
+    return () => {
+      window.removeEventListener('scroll', position, true)
+      window.removeEventListener('resize', position)
+    }
+  }, [button, bar])
+
   const { row } = bar
-  const outputs = jobOutputs(row.job)
+  const { job } = row
+  const outputs = jobOutputs(job)
+  const steps = row.steps.filter(s => s.at !== undefined && s.at >= bar.start && s.at <= bar.end)
   return (
-    <div role="tooltip" className="pointer-events-none absolute z-10 w-60 max-w-[110%] -translate-y-full rounded-lg bg-ink-1 px-3 py-2 text-xs text-white shadow-lg"
-      style={{ top: 26 * bar.track, left: `clamp(-10%, ${center}% - 7.5rem, 100% - 15rem)` }}>
-      <div className="mb-1 flex flex-wrap justify-between gap-x-2 font-semibold wrap-anywhere">
-        <span className="font-mono">{row.segment}</span><span>{inputs(row.job)} → {destination(row.job)}</span>
+    <div id="compaction-job-tooltip" role="tooltip" ref={ref}
+      className="pointer-events-none absolute z-10 w-72 max-w-[110%] rounded-lg bg-ink-1 px-3 py-2 text-[11px] text-white shadow-lg sm:text-xs"
+      style={{ left: `clamp(-10%, ${center}% - 9rem, 100% - 18rem)` }}>
+      <div className="flex items-baseline gap-2 font-semibold">
+        Job <span className="font-mono font-normal break-all text-ink-6">{job.id.slice(0, -6)}<b className="text-white">{job.id.slice(-6)}</b></span>
       </div>
-      {row.steps.filter(s => s.at !== undefined && s.at >= bar.start && s.at <= bar.end).map(s => (
-        <div key={s.version} className="flex justify-between leading-5 text-ink-7">
-          <span className="capitalize">{s.status}</span>{preciseClock.format(s.at)}
-        </div>
-      ))}
-      {outputs.length > 0 && <div className="flex justify-between leading-5 text-ink-7">
-        <span>{row.job.output_ssts.length ? 'Estimated output' : 'Partial output'}</span>
+      <div className="mt-1 font-semibold">{inputs(job)} → {destination(job)}</div>
+      <div className="mt-2 grid grid-cols-[1fr_auto_auto] items-center gap-x-2 border-t border-white/15 pt-1.5 leading-5 text-ink-7 sm:gap-x-5">
+        {steps.map((step, index) => {
+          const interval = bar.intervals.find(i => i.version === step.version)
+          const next = steps[index + 1]
+          const timed = interval && (interval.live || (next && !next.gap))
+          return (
+            <div key={step.version} className="contents">
+              <span className="inline-flex items-center gap-1.5 capitalize">
+                <i className={`size-2 rounded-xs ${interval ? color[interval.phase] : 'border border-ink-5'}`} />
+                {step.status}
+              </span>
+              <span className="text-ink-6">{preciseClock.format(step.at)}</span>
+              <span className="text-right whitespace-nowrap text-white">
+                {timed && (interval.end === interval.start ? '<1 ms' : elapsed(interval.end - interval.start))}
+              </span>
+            </div>
+          )
+        })}
+      </div>
+      {outputs.length > 0 && <div className="mt-1.5 flex justify-between border-t border-white/15 pt-1.5 text-ink-7">
+        <span>{job.output_ssts.length ? 'Estimated output' : 'Partial output'}</span>
         {formatBytes(outputs.reduce((sum, o) => sum + o.est_bytes, 0))}
       </div>}
     </div>
