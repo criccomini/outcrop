@@ -1,100 +1,165 @@
-import { Link } from 'react-router-dom'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useCompactions } from '../api/client'
-import { useDbPath } from '../lib/dbroute'
-import { JobCells, JobHeaders, jobColumns } from '../components/CompactionJobs'
-import { HelpTip } from '../components/HelpTip'
-import { Panel } from '../components/Panel'
-import { useVersionPicker } from '../components/VersionPicker'
+import type { VersionedCompactionsDto } from '../api/types'
+import { CompactionTimeline } from '../components/CompactionTimeline'
+import { JobDrawer, VersionsDrawer } from '../components/CompactionDrawers'
+import { jobOutputs } from '../components/CompactionJobs'
+import { NavIcon } from '../components/NavIcon'
 import { QueryGate } from '../components/QueryGate'
+import { destination, inputs, jobHistory, type JobHistory } from '../lib/compactionTimeline'
+import { formatBytes, formatRelative, formatTime } from '../lib/format'
+
+const grid = 'grid w-full grid-cols-[3rem_1fr_auto_0.75rem] items-center gap-x-1 gap-y-1 px-3 text-left sm:grid-cols-[0.85fr_0.8fr_2fr_1.3fr_1.5fr_1rem] sm:gap-x-2 sm:px-5'
+const control = 'h-8 cursor-pointer rounded-md border border-ink-7 bg-surface-1 px-2 text-[11px] font-medium hover:bg-surface-0 focus-visible:outline-accent disabled:cursor-default disabled:opacity-40 sm:px-3 sm:text-xs'
+const pageSize = 50
 
 export default function Compactions() {
-  const historyQuery = useCompactions()
-  const dbPath = useDbPath()
-  const { checkbox, diffButton } = useVersionPicker('compactions')
-
+  const query = useCompactions(200)
   return (
     <div>
-      <div className="flex items-center justify-between gap-3">
-        <h1 className="text-3xl">Compactions</h1>
-        <div className="flex items-center gap-3">
-          {historyQuery.data?.[0] && (
-            <span className="font-mono text-sm text-ink-4">
-              epoch {historyQuery.data[0].compactor_epoch}
-            </span>
+      <h1 className="text-3xl">Compactions</h1>
+      <div className="mt-5 space-y-4 tabular-nums">
+        <QueryGate query={query}>
+          {versions => versions.length ? <History versions={versions} /> : (
+            <div className="rounded-lg border border-ink-7 bg-surface-1 p-4 text-sm text-ink-4">
+              No compactions file. The compactor has never run against this database.
+            </div>
           )}
-          {diffButton}
-        </div>
-      </div>
-      <div className="mt-6">
-        <QueryGate query={historyQuery}>
-          {(history) => {
-            const columns = jobColumns(history.flatMap((vc) => vc.compactions))
-            return (
-              <Panel
-                action={
-                  <HelpTip>
-                    Newest first; each group is one .compactions file version
-                    with its recent compactor jobs beneath. Pick two versions
-                    to diff them, or open one for its full contents.
-                  </HelpTip>
-                }
-              >
-                {history.length === 0 ? (
-                  <span className="text-sm text-ink-5">
-                    No compactions file — the compactor has never run against
-                    this DB.
-                  </span>
-                ) : (
-                  <div className="overflow-x-auto">
-                  <table className="w-full text-sm">
-                    <thead>
-                      <tr className="text-left text-xs font-semibold uppercase tracking-wider text-ink-5">
-                        <th className="pb-2 pr-2"></th>
-                        <JobHeaders columns={columns} />
-                      </tr>
-                    </thead>
-                    {history.map((vc) => (
-                      <tbody key={vc.id} className="border-t border-ink-7/50">
-                        <tr>
-                          <td className="py-2 pr-2">
-                            {checkbox(vc.id)}
-                          </td>
-                          <td colSpan={columns.labels.length} className="py-2">
-                            <Link
-                              to={dbPath(`/compactions/${vc.id}`)}
-                              className="font-mono text-accent hover:text-accent-high"
-                            >
-                              v{vc.id}
-                            </Link>
-                            <span className="ml-3 text-xs text-ink-4">
-                              epoch {vc.compactor_epoch} ·{' '}
-                              {vc.compactions.length} job
-                              {vc.compactions.length === 1 ? '' : 's'} ·{' '}
-                              {vc.compactions.filter((c) => c.active).length}{' '}
-                              active
-                            </span>
-                          </td>
-                        </tr>
-                        {vc.compactions.map((job) => (
-                          <tr key={job.id} className="border-t border-ink-7/30">
-                            <td className="pr-2"></td>
-                            <JobCells
-                              job={job}
-                              columns={columns}
-                              version={vc === history[0] && job.active ? undefined : vc.id}
-                            />
-                          </tr>
-                        ))}
-                      </tbody>
-                    ))}
-                  </table>
-                  </div>
-                )}
-              </Panel>
-            )
-          }}
         </QueryGate>
       </div>
     </div>
+  )
+}
+
+function History({ versions }: { versions: VersionedCompactionsDto[] }) {
+  const [now, setNow] = useState(Date.now)
+  const [segment, setSegment] = useState('')
+  const [highlight, setHighlight] = useState<string>()
+  const [page, setPage] = useState(0)
+  const jobsPanel = useRef<HTMLElement>(null)
+  const [selected, setSelected] = useState<JobHistory>()
+  const [comparison, setComparison] = useState<VersionedCompactionsDto[]>()
+  useEffect(() => {
+    const timer = window.setInterval(() => setNow(Date.now()), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+
+  const history = useMemo(() => jobHistory(versions), [versions])
+  const segments = new Map(history.map(r => [r.segmentId, r.segment]))
+  const filter = segments.has(segment) ? segment : ''
+  const rows = filter ? history.filter(r => r.segmentId === filter) : history
+  const active = rows.filter(r => r.live).length
+  const offset = Math.max(0, Math.min(page, Math.ceil(rows.length / pageSize) - 1)) * pageSize
+  const current = rows.slice(offset, offset + pageSize)
+  // Follow progress while the drawer is open. Keep its last snapshot if the
+  // job leaves the retained window before the user closes it.
+  const detail = selected && (history.find(r => r.job.id === selected.job.id) ?? { ...selected, live: false })
+  function showPage(index: number) {
+    setPage(index)
+    jobsPanel.current?.focus({ preventScroll: true })
+    jobsPanel.current?.scrollIntoView({ block: 'start' })
+  }
+  function open(row: JobHistory) {
+    setComparison(undefined)
+    setHighlight(undefined)
+    setSelected(row)
+  }
+
+  return (
+    <>
+      <CompactionTimeline rows={rows} now={now} highlight={highlight} onHighlight={setHighlight} onOpen={open} />
+      <section ref={jobsPanel} tabIndex={-1} className="scroll-mt-16 rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm outline-none" aria-label="Compaction jobs">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-4 pb-2 sm:px-5">
+          <div className="flex items-center gap-2">
+            <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">Jobs</h2>
+            <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium ${active ? 'bg-accent-low text-accent-high' : 'bg-surface-2 text-ink-4'}`}>
+              <i className="size-1.5 rounded-full bg-current" />{active ? `${active} active` : 'Idle'}
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5 sm:gap-2">
+            {(segments.size > 1 || filter) && (
+              <select aria-label="Segment" className={`${control} max-w-29 sm:max-w-48`} value={filter}
+                onChange={e => { setSegment(e.target.value); setPage(0) }}>
+                <option value="">All segments</option>
+                {[...segments].sort(([a], [b]) => a.localeCompare(b)).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+              </select>
+            )}
+            <button className={`${control} inline-flex items-center gap-1.5`} aria-haspopup="dialog"
+              onClick={() => { setSelected(undefined); setComparison(versions) }}>
+              <svg className="max-[385px]:hidden" width="15" height="15" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="1.8" fill="none" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M3 4v6h6M3 10a9 9 0 1 1 2 8M12 7v5l3 2" />
+              </svg>
+              Versions <span className="hidden font-mono sm:inline">v{versions[0].id}</span>
+            </button>
+          </div>
+        </div>
+        <div className={`${grid} h-9 border-b border-ink-7 text-xs font-medium text-ink-4 max-sm:hidden`}>
+          <span>Started</span><span>Segment</span><span>Compaction</span><span>Last status</span><span className="text-right">Output</span>
+        </div>
+        {current.map(row => (
+          <JobRow key={row.job.id} row={row} now={now} selected={selected?.job.id === row.job.id}
+            hovered={highlight === row.job.id} onHighlight={setHighlight} onOpen={open} />
+        ))}
+        {!rows.length && <p className="p-5 text-sm text-ink-4">No jobs in the retained versions.</p>}
+        {rows.length > pageSize && (
+          <div className="flex items-center justify-between border-t border-ink-7 px-3 py-2 text-xs text-ink-4 sm:px-5">
+            {offset + 1}–{offset + current.length} of {rows.length} jobs
+            <div className="flex gap-1.5">
+              <button className={control} disabled={!offset} onClick={() => showPage(offset / pageSize - 1)}>Newer</button>
+              <button className={control} disabled={offset + pageSize >= rows.length} onClick={() => showPage(offset / pageSize + 1)}>Older</button>
+            </div>
+          </div>
+        )}
+      </section>
+      {detail && <JobDrawer key={detail.job.id} row={detail} onClose={() => setSelected(undefined)} />}
+      {comparison && <VersionsDrawer versions={comparison} onClose={() => setComparison(undefined)} />}
+    </>
+  )
+}
+
+function JobRow({ row, now, hovered, selected, onHighlight, onOpen }: {
+  row: JobHistory; now: number; hovered: boolean; selected: boolean
+  onHighlight: (id?: string) => void; onOpen: (row: JobHistory) => void
+}) {
+  const { job, created } = row
+  const l0 = job.sources.some(s => s.kind === 'l0')
+  const files = jobOutputs(job)
+  const iso = created !== undefined ? new Date(created).toISOString() : undefined
+  return (
+    <button
+      aria-haspopup="dialog" aria-expanded={selected}
+      className={`${grid} min-h-11 cursor-pointer border-b border-ink-7/60 py-2 text-xs last:border-0 hover:bg-surface-0 focus-visible:-outline-offset-2 focus-visible:outline-accent sm:text-[13px] ${selected ? 'bg-accent-low/40' : hovered ? 'bg-surface-0' : ''}`}
+      onClick={() => onOpen(row)}
+      onPointerEnter={e => { if (e.pointerType === 'mouse') onHighlight(job.id) }} onPointerLeave={() => onHighlight()}
+    >
+      <time className="text-ink-4 max-sm:col-start-1 max-sm:row-start-2 max-sm:text-[10px]" dateTime={iso} title={formatTime(iso)}>{formatRelative(iso, now)}</time>
+      <span className="truncate font-mono max-sm:col-start-1 max-sm:row-start-1" title={row.segment}>{row.segment}</span>
+      <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1 max-sm:col-start-2 max-sm:row-start-1 max-sm:text-[11px]">
+        <span className={`hidden size-6 items-center justify-center rounded-md bg-current/10 md:inline-flex ${l0 ? 'text-teal-700' : 'text-accent'}`}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d={l0 ? 'M4 4h4v4H4zM4 16h4v4H4zM11 6c3 0 2 6 6 6h4m-4-4 4 4-4 4M11 18c3 0 2-4 5-5' : 'M4 4h3c5 0 4 8 9 8h4m-4-4 4 4-4 4M4 20h3c3 0 4-3 5-5'} />
+          </svg>
+        </span>
+        {inputs(job)}<span className="text-ink-4">→</span>
+        <span className="font-mono font-semibold">{destination(job)}</span>
+      </span>
+      <span className={`flex items-center gap-1.5 text-xs capitalize max-sm:col-start-2 max-sm:row-start-2 max-sm:text-[11px] ${job.status === 'failed' ? 'text-rose-700' : row.live ? 'font-medium text-accent-high' : 'text-ink-4'}`}>
+        {job.status === 'completed' ? (
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="text-teal-700" aria-hidden="true">
+            <path d="M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m5 0 3 3 5-6" />
+          </svg>
+        ) : job.status === 'compacted' ? <NavIcon name="layers" /> : <i className="mx-1 size-1.5 rounded-full bg-current" />}
+        {job.status}
+      </span>
+      <span className="flex flex-col items-end justify-end gap-x-2 text-right whitespace-nowrap max-sm:col-start-3 max-sm:row-span-2 max-sm:row-start-1 lg:flex-row lg:items-baseline">
+        {files.length ? <>
+          <span className="text-[11px] text-ink-4 max-lg:order-last">{files.length} SST{files.length === 1 ? '' : 's'}{!job.output_ssts.length && ' partial'}</span>
+          <span className="font-semibold lg:min-w-16">{formatBytes(files.reduce((n, f) => n + f.est_bytes, 0))}</span>
+        </> : '—'}
+      </span>
+      <svg width="13" height="13" viewBox="0 0 16 16" stroke="currentColor" strokeWidth="1.6" fill="none" aria-hidden="true" className="text-ink-4 max-sm:col-start-4 max-sm:row-span-2 max-sm:row-start-1">
+        <path d="m6 3 5 5-5 5" />
+      </svg>
+    </button>
   )
 }
