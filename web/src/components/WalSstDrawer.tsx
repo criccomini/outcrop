@@ -59,12 +59,6 @@ export function WalSstDrawer({ entry, wal, now, onClose }: {
       {pending && entry.id >= wal.next_wal_sst_id && (
         <p className="mt-2 text-sm leading-5 text-ink-3">This file is newer than the manifest.</p>
       )}
-
-      <p className="mt-5 border-t border-ink-7 pt-4 text-xs leading-5 text-ink-4">
-        SlateDB’s SST reader exposes block indexes and content statistics only for compacted SSTs.
-        After a flush, inspect those files in the{' '}
-        <Link className="font-medium text-accent-high hover:underline" to={dbPath('/lsm')}>LSM Tree</Link>.
-      </p>
     </Drawer>
   )
 }
