@@ -1,20 +1,16 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Link } from 'react-router-dom'
+import { useQueryClient } from '@tanstack/react-query'
+import { Link, useSearchParams } from 'react-router-dom'
 import { fetchSearch } from '../api/client'
 import { dbUrl } from '../lib/dbroute'
 import type { SearchDto } from '../api/types'
 import { ESCAPE_OVERLAY, ESCAPE_SOFT, useEscape } from '../lib/escape'
 import { formatBytes, formatRelative } from '../lib/format'
+import { keyText } from '../lib/range'
 
-const ULID_RE = /^[0-7][0-9A-HJKMNP-TV-Z]{25}$/i
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
-
-/**
- * Search-as-you-type state shared by the desktop bar and the mobile
- * overlay: debounced, fired only once the text is structurally a
- * ULID/UUID, with a stale-response guard.
- */
+/** Desktop and mobile share debouncing and the stale-response guard. */
 function useUlidSearch(dbId: string) {
+  const client = useQueryClient()
   const [q, setQ] = useState('')
   const [open, setOpen] = useState(false)
   const [loading, setLoading] = useState(false)
@@ -24,11 +20,10 @@ function useUlidSearch(dbId: string) {
   const seq = useRef(0)
   const runSearch = useCallback(async (query: string) => {
     const id = ++seq.current
-    setOpen(true)
     setLoading(true)
     setError(null)
     try {
-      const r = await fetchSearch(dbId, query)
+      const r = await fetchSearch(client, dbId, query)
       if (seq.current === id) setResult(r)
     } catch (err) {
       if (seq.current === id) {
@@ -38,20 +33,18 @@ function useUlidSearch(dbId: string) {
     } finally {
       if (seq.current === id) setLoading(false)
     }
-  }, [dbId])
+  }, [client, dbId])
 
-  const query = q.trim()
-  const validQuery = ULID_RE.test(query) || UUID_RE.test(query)
+  const query = q.trim().replace(/^(?:…|\.\.\.)/, '')
+  const validQuery = /^[a-z0-9-]{2,36}$/i.test(query)
 
   useEffect(() => {
-    if (!validQuery) {
-      setResult(null)
-      setError(null)
-      setLoading(false)
-      setOpen(query !== '')
-      return
-    }
-    const t = setTimeout(() => void runSearch(query), 300)
+    setResult(null)
+    setError(null)
+    setLoading(validQuery)
+    setOpen(query !== '')
+    if (!validQuery) return
+    const t = setTimeout(() => void runSearch(query), 200)
     return () => {
       clearTimeout(t)
       seq.current++ // Ignore in-flight results when the input changes.
@@ -60,7 +53,8 @@ function useUlidSearch(dbId: string) {
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault()
-    if (validQuery) void runSearch(query)
+    setOpen(query !== '')
+    if (validQuery && !loading) void runSearch(query)
   }
 
   return {
@@ -78,6 +72,20 @@ function useUlidSearch(dbId: string) {
 }
 
 type Search = ReturnType<typeof useUlidSearch>
+
+function HighlightId({ id, query }: { id: string; query: string }) {
+  const start = id.toUpperCase().lastIndexOf(query.toUpperCase())
+  if (start === -1) return <>{id}</>
+  return (
+    <>
+      {id.slice(0, start)}
+      <mark className="rounded-sm bg-accent-low font-semibold text-accent-high">
+        {id.slice(start, start + query.length)}
+      </mark>
+      {id.slice(start + query.length)}
+    </>
+  )
+}
 
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
@@ -101,8 +109,11 @@ function SearchResults({
   onNavigate: () => void
 }) {
   const { query, validQuery, loading, error, result } = search
+  const [params] = useSearchParams()
+  const matches = result?.sst_matches ?? []
   const empty =
     result !== null &&
+    matches.length === 0 &&
     !result.sst_object &&
     result.manifests.length === 0 &&
     result.compactions.length === 0 &&
@@ -110,18 +121,50 @@ function SearchResults({
   return (
     <>
       {!validQuery && query !== '' && (
-        <div className="px-3 py-2 text-sm text-ink-5">
-          Keep typing — ULIDs are 26 characters, checkpoint UUIDs 36
-          <span className="ml-1 font-mono text-xs">({query.length})</span>
+        <div className="px-3 py-2 text-sm text-ink-4">
+          Enter at least two characters from an SST ID or checkpoint UUID.
         </div>
       )}
       {loading && <div className="px-3 py-2 text-sm text-ink-4">Searching…</div>}
       {error && <div className="px-3 py-2 text-sm text-red-800">{error}</div>}
       {empty && (
         <div className="px-3 py-2 text-sm text-ink-5">
-          No objects or references found for{' '}
+          {result.manifest_id !== undefined
+            ? `No matching SSTs or checkpoints in manifest #${result.manifest_id} for `
+            : 'No objects or references found for '}
           <span className="font-mono text-xs">{result?.query}</span>.
         </div>
+      )}
+      {result && matches.length > 0 && (
+        <Section title={`SSTs · manifest #${result.manifest_id}`}>
+          {matches.map((hit) => {
+            const qs = new URLSearchParams({ sst: hit.ulid })
+            if (params.has('manifest_id') && result.manifest_id !== undefined) {
+              qs.set('manifest_id', String(result.manifest_id))
+            }
+            if (hit.segment !== undefined) qs.set('segment', String(hit.segment))
+            return (
+              <Link
+                key={hit.ulid}
+                to={dbUrl(dbId, `/lsm?${qs}`)}
+                onClick={onNavigate}
+                className="-mx-1.5 block rounded-md px-1.5 py-2 text-xs hover:bg-surface-2 focus:bg-surface-2"
+              >
+                <div className="flex items-center gap-2">
+                  <span className="font-mono text-ink-2">
+                    <HighlightId id={hit.view_id ?? hit.ulid} query={result.query} />
+                  </span>
+                  <span className="ml-auto text-ink-4">{formatBytes(hit.est_bytes)}</span>
+                </div>
+                <div className="mt-1 truncate text-ink-4">
+                  {hit.view_id && 'View · '}
+                  {hit.prefix && <><code>{keyText(hit.prefix)}</code> · </>}
+                  {hit.level}
+                </div>
+              </Link>
+            )
+          })}
+        </Section>
       )}
       {result?.sst_object && (
         <Section title="Object">
@@ -202,7 +245,12 @@ function SearchResults({
                   onClick={onNavigate}
                   className="text-accent hover:text-accent-high"
                 >
-                  {c.name ?? c.id.slice(0, 8)}
+                  {c.name ?? (result.manifest_id === undefined ? c.id.slice(0, 8) : 'Checkpoint')}
+                  {result.manifest_id !== undefined && (
+                    <span className="block break-all text-ink-3">
+                      <HighlightId id={c.id} query={result.query} />
+                    </span>
+                  )}
                 </Link>
                 <span className="ml-2 text-xs text-ink-4">
                   → manifest #{c.manifest_id}
@@ -282,7 +330,7 @@ export function SearchBar({ dbId }: { dbId: string }) {
           onChange={(e) => setQ(e.target.value)}
           onFocus={() => setFocused(true)}
           onBlur={() => setFocused(false)}
-          placeholder="Search ULID / checkpoint UUID…"
+          placeholder="Search full or partial IDs…"
           spellCheck={false}
           className="w-full rounded-md border border-ink-6 bg-surface-0 py-1.5 pl-3 pr-8 font-mono text-xs text-ink-2 placeholder:font-sans placeholder:text-ink-5 focus:border-ink-4 focus:outline-none"
         />
@@ -346,7 +394,7 @@ export function MobileSearch({ dbId }: { dbId: string }) {
                 autoFocus
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
-                placeholder="Search ULID / checkpoint UUID…"
+                placeholder="Search full or partial IDs…"
                 spellCheck={false}
                 className="min-w-0 flex-1 rounded-md border border-ink-6 bg-surface-0 px-3 py-2 font-mono text-xs text-ink-2 placeholder:font-sans placeholder:text-ink-5 focus:border-ink-4 focus:outline-none"
               />

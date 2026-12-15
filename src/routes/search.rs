@@ -8,7 +8,7 @@ use ulid::Ulid;
 
 use crate::dto::{
     SearchCheckpointHitDto, SearchCompactionHitDto, SearchDto, SearchManifestHitDto, SearchRole,
-    SearchSstObjectDto,
+    SearchSstHitDto, SearchSstObjectDto,
 };
 use crate::error::ApiError;
 use crate::registry::Registry;
@@ -24,11 +24,88 @@ const MANIFEST_SCAN_LIMIT: usize = 80;
 const MANIFEST_HIT_LIMIT: usize = 20;
 /// Recent .compactions versions swept.
 const COMPACTIONS_SCAN_LIMIT: u64 = 30;
+const FRAGMENT_LIMIT: usize = 20;
 
-#[derive(Deserialize, utoipa::IntoParams)]
+#[derive(Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct SearchParams {
+    /// A full ULID or UUID, or at least two characters from an ID.
     q: String,
+    /// Scope ID fragments to this manifest (default: latest).
+    manifest_id: Option<u64>,
+    /// Prefer this segment among equally good matches.
+    segment: Option<usize>,
+}
+
+fn match_rank(id: &str, needle: &str) -> u8 {
+    if id.ends_with(needle) {
+        0
+    } else if id.starts_with(needle) {
+        1
+    } else if id.contains(needle) {
+        2
+    } else {
+        3
+    }
+}
+
+/// Search the cached manifest directly, including histogram-only levels. Never
+/// list the bucket, read individual SSTs or scan history for each keystroke.
+fn fragment_matches(
+    m: &VersionedManifest,
+    needle: &str,
+    preferred: Option<usize>,
+) -> Vec<SearchSstHitDto> {
+    let root = (None, m.l0(), m.compacted());
+    let segments = m
+        .segments()
+        .iter()
+        .enumerate()
+        .map(|(i, seg)| (Some(i), seg.l0(), seg.compacted()));
+    let mut best = Vec::new();
+    let mut buf = [0; 26];
+    for (segment, l0, runs) in std::iter::once(root).chain(segments) {
+        let sorted = runs
+            .iter()
+            .flat_map(|r| r.sst_views().iter().map(move |v| (Some(r.id), v)));
+        for (run, view) in l0.iter().map(|v| (None, v)).chain(sorted) {
+            let id = view.sst.id.value();
+            let file_rank = match_rank(id.array_to_str(&mut buf), needle);
+            let view_rank = if view.id == id {
+                file_rank
+            } else {
+                match_rank(view.id.array_to_str(&mut buf), needle)
+            };
+            let rank = file_rank.min(view_rank);
+            if rank == 3 {
+                continue;
+            }
+            // Keep only the best location per file, and only a bounded set
+            // of candidates even for a prefix shared by the entire database.
+            let score = (rank, segment != preferred, view_rank < file_rank);
+            let pos = best.partition_point(|(s, _, _)| *s <= score);
+            if pos >= FRAGMENT_LIMIT {
+                continue;
+            }
+            if let Some(old) = best.iter().position(|(_, found, _)| *found == id) {
+                if old < pos {
+                    continue;
+                }
+                best.remove(old);
+            }
+            let hit = SearchSstHitDto {
+                ulid: id.to_string(),
+                view_id: (view_rank < file_rank).then(|| view.id.to_string()),
+                level: run.map_or_else(|| "L0".into(), |id| format!("SR {id}")),
+                segment,
+                prefix: segment.map(|i| crate::convert::key_dto(m.segments()[i].prefix())),
+                est_bytes: view.estimate_size(),
+            };
+            best.insert(pos, (score, id, hit));
+            best.truncate(FRAGMENT_LIMIT);
+        }
+    }
+    best.into_iter().map(|(_, _, hit)| hit).collect()
 }
 
 fn scan_views<'a>(
@@ -75,11 +152,13 @@ fn manifest_places(m: &VersionedManifest, ulid: &Ulid) -> Vec<String> {
     places
 }
 
-/// ULID search across the DB: the SST object itself, manifests whose trees
+/// ID fragments match SSTs, views and checkpoints in one manifest.
+/// A full ID searches across the DB: the SST object itself, manifests whose trees
 /// reference it (as an SST id or an L0 view id), compactor jobs (by job id
 /// or output SST), and — when the query parses as a UUID — checkpoints.
 #[utoipa::path(get, path = "/api/dbs/{db}/search", tag = "search", params(crate::routes::DbPathParam, SearchParams), responses(
     (status = 200, description = "Matches across manifests, checkpoints, SSTs and compactions", body = SearchDto),
+    (status = 400, description = "Invalid ID or fragment", body = crate::dto::ErrorDto),
     (status = 404, description = "Unknown database or missing resource", body = crate::dto::ErrorDto),
 ))]
 pub async fn search(
@@ -91,14 +170,10 @@ pub async fn search(
     let query = params.q.trim().to_string();
     let ulid = Ulid::from_string(&query).ok();
     let uuid = uuid::Uuid::parse_str(&query).ok();
-    if ulid.is_none() && uuid.is_none() {
-        return Err(ApiError::BadRequest(format!(
-            "'{query}' is not a ULID (or checkpoint UUID)"
-        )));
-    }
-
     let mut out = SearchDto {
         query: query.clone(),
+        manifest_id: None,
+        sst_matches: Vec::new(),
         sst_object: None,
         manifests: Vec::new(),
         manifests_scanned: 0,
@@ -106,6 +181,36 @@ pub async fn search(
         compactions: Vec::new(),
         checkpoints: Vec::new(),
     };
+
+    if ulid.is_none() && uuid.is_none() {
+        if !(2..36).contains(&query.len())
+            || !query
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(ApiError::BadRequest(
+                "Expected a ULID, UUID or ID fragment of at least two characters".into(),
+            ));
+        }
+        let m = state.require_manifest(params.manifest_id).await?;
+        out.manifest_id = Some(m.id());
+        if query.len() < 26 && !query.contains('-') {
+            out.sst_matches = fragment_matches(&m, &query.to_ascii_uppercase(), params.segment);
+        }
+        let needle = query.to_ascii_lowercase();
+        out.checkpoints = m
+            .checkpoints()
+            .iter()
+            .filter(|c| c.id.to_string().contains(&needle))
+            .take(FRAGMENT_LIMIT)
+            .map(|c| SearchCheckpointHitDto {
+                id: c.id.to_string(),
+                name: c.name.clone(),
+                manifest_id: c.manifest_id,
+            })
+            .collect();
+        return Ok(Json(out));
+    }
 
     if let Some(ulid) = ulid {
         // One HEAD on the physical owner avoids listing its whole compacted/
@@ -239,11 +344,46 @@ mod tests {
             Path(DbPathParam { db: db.into() }),
             Query(SearchParams {
                 q: ulid.to_string(),
+                ..Default::default()
             }),
         )
         .await
         .unwrap()
         .0
+    }
+
+    #[tokio::test]
+    async fn partial_id_matches_the_sst_in_a_single_manifest() {
+        let store = Arc::new(InMemory::new());
+        let view = seed_sst(store.clone(), "demo").await;
+        let registry = registry(store, "");
+        let state = registry.resolve("mem:demo").await.unwrap();
+        let manifest = state.require_manifest(None).await.unwrap();
+        let id = view.sst.id.value().to_string();
+        for fragment in [&id[24..], &id[8..14], &id[..5]] {
+            let result = search(
+                DbState(state.clone()),
+                State(registry.clone()),
+                Path(DbPathParam {
+                    db: "mem:demo".into(),
+                }),
+                Query(SearchParams {
+                    q: fragment.to_ascii_lowercase(),
+                    manifest_id: Some(manifest.id()),
+                    segment: None,
+                }),
+            )
+            .await
+            .unwrap()
+            .0;
+            assert_eq!(result.manifest_id, Some(manifest.id()));
+            assert_eq!(result.manifests_scanned, 0);
+            assert_eq!(result.sst_matches.len(), 1);
+            assert_eq!(result.sst_matches[0].ulid, id);
+            assert_eq!(result.sst_matches[0].level, "L0");
+        }
+        assert!(match_rank("A69", "69") < match_rank("69A", "69"));
+        assert!(match_rank("A69", "69") < match_rank("A69B", "69"));
     }
 
     #[tokio::test]

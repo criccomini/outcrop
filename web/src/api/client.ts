@@ -70,9 +70,18 @@ export function useDbs() {
   })
 }
 
-/** One-shot ULID/UUID search against a DB (invoked imperatively). */
-export function fetchSearch(db: string, q: string): Promise<SearchDto> {
-  return fetchJson(`${api(db)}/search?q=${encodeURIComponent(q)}`)
+/** Search the snapshot already on screen, even if a newer manifest exists. */
+export function fetchSearch(client: QueryClient, db: string, q: string): Promise<SearchDto> {
+  const qs = new URLSearchParams({ q })
+  const summary = client.getQueriesData<LsmSummaryDto>({
+    queryKey: [db, 'lsm-summary'],
+    type: 'active',
+  })[0]?.[1]
+  if (summary) {
+    qs.set('manifest_id', String(summary.manifest_id))
+    if (summary.segment !== undefined) qs.set('segment', String(summary.segment))
+  }
+  return fetchJson(`${api(db)}/search?${qs}`)
 }
 
 /** Request a discovery rescan and use the server's shared result. */

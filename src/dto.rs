@@ -639,8 +639,32 @@ pub struct SearchCheckpointHitDto {
 }
 
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
+pub struct SearchSstHitDto {
+    pub ulid: String,
+    /// Present when the fragment matched a distinct view ID.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub view_id: Option<String>,
+    pub level: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub segment: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub prefix: Option<KeyDto>,
+    pub est_bytes: u64,
+}
+
+#[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct SearchDto {
     pub query: String,
+    /// ID fragments search just this manifest. Full IDs use the history scan.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub manifest_id: Option<u64>,
+    /// Up to 20 matching SSTs, preferring suffixes shown on chart bars.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sst_matches: Vec<SearchSstHitDto>,
     /// The compacted SST object itself, when it exists in the store.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]

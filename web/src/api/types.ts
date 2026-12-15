@@ -459,11 +459,18 @@ export interface components {
         SearchDto: {
             checkpoints: components["schemas"]["SearchCheckpointHitDto"][];
             compactions: components["schemas"]["SearchCompactionHitDto"][];
+            /**
+             * Format: int64
+             * @description ID fragments search just this manifest. Full IDs use the history scan.
+             */
+            manifest_id?: number;
             /** @description Manifests referencing the ULID, newest first (capped). */
             manifests: components["schemas"]["SearchManifestHitDto"][];
             manifests_scanned: number;
             manifests_total: number;
             query: string;
+            /** @description Up to 20 matching SSTs, preferring suffixes shown on chart bars. */
+            sst_matches?: components["schemas"]["SearchSstHitDto"][];
             /** @description The compacted SST object itself, when it exists in the store. */
             sst_object?: components["schemas"]["SearchSstObjectDto"];
         };
@@ -478,6 +485,16 @@ export interface components {
         };
         /** @enum {string} */
         SearchRole: "job" | "output";
+        SearchSstHitDto: {
+            /** Format: int64 */
+            est_bytes: number;
+            level: string;
+            prefix?: components["schemas"]["KeyDto"];
+            segment?: number;
+            ulid: string;
+            /** @description Present when the fragment matched a distinct view ID. */
+            view_id?: string;
+        };
         SearchSstObjectDto: {
             /** Format: date-time */
             last_modified: string;
@@ -681,6 +698,7 @@ export type SearchCompactionHitDto = components['schemas']['SearchCompactionHitD
 export type SearchDto = components['schemas']['SearchDto'];
 export type SearchManifestHitDto = components['schemas']['SearchManifestHitDto'];
 export type SearchRole = components['schemas']['SearchRole'];
+export type SearchSstHitDto = components['schemas']['SearchSstHitDto'];
 export type SearchSstObjectDto = components['schemas']['SearchSstObjectDto'];
 export type SegmentDto = components['schemas']['SegmentDto'];
 export type SegmentMetaDto = components['schemas']['SegmentMetaDto'];

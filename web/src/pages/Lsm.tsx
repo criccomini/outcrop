@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useSearchParams } from 'react-router-dom'
 import { useLsmSummary, useManifestIds } from '../api/client'
 import { LsmTreeViz } from '../components/LsmTreeViz'
@@ -11,14 +11,16 @@ export default function Lsm() {
   const [params, setParams] = useSearchParams()
   const rawId = params.get('manifest_id')
   const manifestId = rawId !== null ? Number(rawId) : undefined
+  const rawSegment = params.get('segment')
+  const segment = rawSegment && /^\d+$/.test(rawSegment) ? Number(rawSegment) : undefined
   // ?sst=ULID (e.g. from search results) opens the drawer — on load, and
   // when the param changes while the page is already mounted (clicking a
   // search result from the LSM page itself only updates the URL).
   const sstParam = params.get('sst')
   const [selected, setSelected] = useState<string | null>(() => sstParam)
   useEffect(() => {
-    if (sstParam) setSelected(sstParam)
-  }, [sstParam])
+    setSelected(sstParam)
+  }, [sstParam, manifestId, segment])
   // Closing also strips ?sst=, so re-clicking the same search result is a
   // param change again rather than a no-op.
   function closeDrawer() {
@@ -29,28 +31,18 @@ export default function Lsm() {
       setParams(next, { replace: true })
     }
   }
-  // -1 = no explicit pick: the server returns the root tree, or falls
-  // through to segment 0 when a segmented DB's root is empty.
-  const [segmentIdx, setSegmentIdx] = useState<number>(-1)
-  const query = useLsmSummary(
-    manifestId,
-    segmentIdx >= 0 ? segmentIdx : undefined,
-  )
+  const query = useLsmSummary(manifestId, segment)
   const ids = useManifestIds()
 
-  // A different manifest may have different segments, and its SSTs may since
-  // have been GC'd — reset the drill-down state when the view target moves.
-  // Not on mount, though: that would clobber a ?sst= deep link.
-  const mounted = useRef(false)
-  useEffect(() => {
-    if (!mounted.current) {
-      mounted.current = true
-      return
-    }
-    setSelected(null)
-    setSegmentIdx(-1)
-  }, [manifestId])
+  function viewSegment(index?: number) {
+    const next = new URLSearchParams(params)
+    next.delete('sst')
+    if (index === undefined) next.delete('segment')
+    else next.set('segment', String(index))
+    setParams(next, { replace: true })
+  }
 
+  // A different manifest can have a different set of segment indices.
   function viewManifest(id: number | undefined) {
     setParams(id === undefined ? {} : { manifest_id: String(id) }, {
       replace: true,
@@ -74,7 +66,7 @@ export default function Lsm() {
           // otherwise hide its tab. The server applies the same rule when
           // no segment is requested, so `segment` says which tab is live.
           const showRoot = !hasSegments || lsm.root_sst_count > 0
-          const effIdx = segmentIdx >= 0 ? segmentIdx : (lsm.segment ?? -1)
+          const effIdx = segment ?? lsm.segment ?? -1
           const historical = manifestId !== undefined
           return (
             <div className="mt-6 space-y-6">
@@ -151,7 +143,7 @@ export default function Lsm() {
                     <SegmentTab
                       label="root"
                       active={effIdx === -1}
-                      onClick={() => setSegmentIdx(-1)}
+                      onClick={() => viewSegment()}
                     />
                   )}
                   {lsm.segments.map((seg, i) => (
@@ -160,7 +152,7 @@ export default function Lsm() {
                       label={keyText(seg.prefix)}
                       title={`${seg.sst_count.toLocaleString()} SSTs`}
                       active={effIdx === i}
-                      onClick={() => setSegmentIdx(i)}
+                      onClick={() => viewSegment(i)}
                     />
                   ))}
                 </div>

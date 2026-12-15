@@ -141,6 +141,11 @@ Everything the UI shows comes from a JSON API you can use directly:
   has an empty path, for example `default:`. Use `GET /api/dbs?rescan=1`
   to request a fresh scan. Concurrent scans share a single walk and
   repeat manual requests reuse the result for 10 seconds.
+- `GET /api/dbs/{db}/search?q=69` matches ID fragments of two or more
+  characters against SSTs, views and checkpoints in one manifest. It
+  returns up to 20 SSTs and 20 checkpoints. SST suffix matches come first.
+  Use `manifest_id` for a historical tree and `segment` to prioritize a
+  segment. Full IDs also support object, history and compaction lookups.
 - `GET /api/openapi.json`: OpenAPI 3.1 document covering every endpoint
   and schema. Run `outcrop openapi` to print the same JSON offline.
 - `GET /api/docs`: interactive API reference rendering that spec (the
