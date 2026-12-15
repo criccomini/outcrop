@@ -227,12 +227,6 @@
   .lsm-metrics > div:not(:last-child) { padding-right: 8px; }
 }
 
-/* On phones, position the help text inside the full overlap row. */
-@media (width < 48rem) {
-  .lsm-metrics dt .group { position: static; }
-  .lsm-metrics dt .group > span:last-child { max-width: 100%; }
-}
-
 .lsm-timeline {
   appearance: none;
   height: 30px;
