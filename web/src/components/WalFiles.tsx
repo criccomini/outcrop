@@ -6,7 +6,7 @@ import { useEscape } from '../lib/escape'
 import { formatBytes } from '../lib/format'
 import { walAge, walPageStart } from '../lib/wal'
 
-const pageSize = 6
+const pageSize = 50
 const columns = 'grid grid-cols-[minmax(0,1.3fr)_minmax(5rem,1fr)_minmax(4rem,0.65fr)_1rem] items-center gap-x-1.5 sm:gap-x-4'
 const pager = 'cursor-pointer rounded-md border border-ink-7 px-2 py-1.5 enabled:hover:bg-surface-2 disabled:cursor-default disabled:opacity-40 max-[360px]:px-1.5 sm:px-2.5'
 const stamp = new Intl.DateTimeFormat(undefined, {
@@ -30,6 +30,7 @@ export function WalFiles({ wal, now, position, onChange }: {
   const page = files.slice(start, start + pageSize)
   const end = start + page.length
   const selected = page.find((file) => file.id === position.open)
+  const list = useRef<HTMLDivElement>(null)
   const expanded = useRef<HTMLDivElement>(null)
   useLayoutEffect(() => {
     expanded.current?.scrollIntoView({ block: 'nearest' })
@@ -38,12 +39,14 @@ export function WalFiles({ wal, now, position, onChange }: {
 
   function changePage(index: number) {
     onChange({ anchor: index > 0 ? files[index].id : undefined })
+    list.current?.focus({ preventScroll: true })
+    list.current?.scrollIntoView({ block: 'start' })
   }
 
   return (
     <>
-      <div className="px-3.5 pb-1 sm:px-5">
-        <div className={`${columns} min-h-10 border-b border-ink-7 text-xs font-medium text-ink-4`}>
+      <div ref={list} tabIndex={-1} className="scroll-mt-14 px-3.5 pb-1 outline-none sm:px-5">
+        <div className={`${columns} sticky top-14 z-10 min-h-10 border-b border-ink-7 bg-surface-1 text-xs font-medium text-ink-4`}>
           <span className="flex items-center gap-1.5">WAL ID <Arrow /></span>
           <span>Written</span>
           <span className="text-right">Size</span>
@@ -65,7 +68,7 @@ export function WalFiles({ wal, now, position, onChange }: {
                 </div>
               )}
               <div ref={open ? expanded : undefined}
-                className="-mx-2 scroll-mt-16 px-2 has-[button:hover]:bg-surface-0 has-[button[aria-expanded=true]]:bg-surface-0">
+                className="-mx-2 scroll-mt-26 px-2 has-[button:hover]:bg-surface-0 has-[button[aria-expanded=true]]:bg-surface-0">
                 <button
                   type="button"
                   aria-expanded={open}
