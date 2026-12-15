@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::extract::{Path, Query};
 use axum::Json;
 use serde::Deserialize;
@@ -7,6 +9,7 @@ use crate::diff::diff_manifests;
 use crate::dto::{ManifestDiffDto, ManifestDto, ManifestIdDto, ManifestSummaryDto};
 use crate::error::ApiError;
 use crate::routes::DbState;
+use crate::state::MANIFEST_LIST_LIMIT;
 
 /// All retained manifest ids with timestamps, ascending. Served straight
 /// from the cached listing — zero per-manifest GETs, unlike `list`.
@@ -44,22 +47,27 @@ pub struct ListParams {
 pub async fn list(
     DbState(state): DbState,
     Query(params): Query<ListParams>,
-) -> Result<Json<Vec<ManifestSummaryDto>>, ApiError> {
+) -> Result<Json<Vec<Arc<ManifestSummaryDto>>>, ApiError> {
     let entries = state.manifest_entries().await?;
-    let limit = params.limit.unwrap_or(50).clamp(1, 500);
-    let selected = entries
+    let limit = params.limit.unwrap_or(50).clamp(1, MANIFEST_LIST_LIMIT);
+    let end = entries.partition_point(|e| e.id <= params.end.unwrap_or(u64::MAX));
+    // Read oldest first to leave the newest full manifests hot for /activity.
+    // On the next poll, reuse all overlapping summaries before inserting new ones.
+    let selected = entries[end.saturating_sub(limit)..end]
         .iter()
-        .rev()
-        .filter(|e| params.start.is_none_or(|s| e.id >= s) && params.end.is_none_or(|x| e.id <= x))
-        .take(limit);
+        .filter(|e| params.start.is_none_or(|s| e.id >= s));
     let mut out = Vec::new();
     for entry in selected {
+        if let Some(summary) = state.manifest_summaries.get(&entry.id) {
+            out.push(summary);
+            continue;
+        }
         // The manifest may have been GC'd between the LIST and this read.
         let Some(m) = state.manifest_by_id(entry.id).await? else {
             continue;
         };
         let totals = convert::manifest_totals(&m);
-        out.push(ManifestSummaryDto {
+        let summary = Arc::new(ManifestSummaryDto {
             id: entry.id,
             last_modified: Some(entry.last_modified),
             writer_epoch: m.writer_epoch(),
@@ -70,7 +78,10 @@ pub async fn list(
             est_total_bytes: totals.est_total_bytes,
             checkpoint_count: m.checkpoints().len(),
         });
+        state.manifest_summaries.put(entry.id, summary.clone());
+        out.push(summary);
     }
+    out.reverse();
     Ok(Json(out))
 }
 
@@ -115,4 +126,50 @@ pub async fn diff(
         &convert::manifest_dto(&ma),
         &convert::manifest_dto(&mb),
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use slatedb::object_store::{memory::InMemory, path::Path as ObjectPath, ObjectStoreExt};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn max_history_page_reuses_summaries_and_keeps_recent_manifests_hot() {
+        let store = Arc::new(InMemory::new());
+        let db = slatedb::Db::open("db", store.clone()).await.unwrap();
+        db.close().await.unwrap();
+        let state = Arc::new(AppState::new(
+            "db".into(),
+            "memory".into(),
+            store.clone(),
+            Duration::from_secs(60),
+        ));
+        let base = state.admin.read_manifest(None).await.unwrap().unwrap().id();
+        let path = |id| ObjectPath::from(format!("db/manifest/{id:020}.manifest"));
+        let last = base + MANIFEST_LIST_LIMIT as u64;
+        for id in base + 1..=last {
+            store.copy(&path(base), &path(id)).await.unwrap();
+        }
+        let page = || {
+            list(
+                DbState(state.clone()),
+                Query(ListParams {
+                    start: None,
+                    end: None,
+                    limit: Some(usize::MAX),
+                }),
+            )
+        };
+        let first = page().await.unwrap().0;
+        assert_eq!(first.len(), MANIFEST_LIST_LIMIT);
+        assert_eq!(first[0].id, last);
+        assert_eq!(first.last().unwrap().id, base + 1);
+        store.delete(&path(last)).await.unwrap();
+        let second = page().await.unwrap().0;
+        assert_eq!(second.len(), first.len());
+        assert!(first.iter().zip(&second).all(|(a, b)| Arc::ptr_eq(a, b)));
+        assert!(state.manifest_by_id(last).await.unwrap().is_some());
+    }
 }

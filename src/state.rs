@@ -16,8 +16,8 @@ use ulid::Ulid;
 
 use crate::cache::{LruMap, TtlCache};
 use crate::dto::{
-    CompactorStateDto, GcEventDto, GcKind, LsmSummaryDto, ObjectEntry, SstDetailDto,
-    VersionedCompactionsDto,
+    CompactorStateDto, GcEventDto, GcKind, LsmSummaryDto, ManifestSummaryDto, ObjectEntry,
+    SstDetailDto, VersionedCompactionsDto,
 };
 use crate::error::ApiError;
 
@@ -25,6 +25,7 @@ type CompactedEntry = ObjectEntry<Ulid>;
 type Snapshot<Id> = Option<(DateTime<Utc>, HashMap<Id, (u64, DateTime<Utc>)>)>;
 
 const GC_EVENT_CAP: usize = 500;
+pub const MANIFEST_LIST_LIMIT: usize = 500;
 
 /// Most often the full reconciling sweep of `compacted/` may run.
 const FULL_SWEEP_FLOOR: Duration = Duration::from_secs(60);
@@ -155,6 +156,8 @@ pub struct AppState {
     compacted: CompactedCache,
     compactor_state: TtlCache<CompactorStateDto>,
     manifest_by_id: LruMap<u64, VersionedManifest>,
+    /// A whole page of history fits without retaining hundreds of extra LSM trees.
+    pub manifest_summaries: LruMap<u64, ManifestSummaryDto>,
     pub sst_details: LruMap<Ulid, SstDetailDto>,
     /// Summaries are pure functions of an immutable manifest, keyed by
     /// (manifest id, requested segment index; None = root/auto).
@@ -190,6 +193,7 @@ impl AppState {
             compacted: CompactedCache::new(ttl),
             compactor_state: TtlCache::new(ttl),
             manifest_by_id: LruMap::new(256),
+            manifest_summaries: LruMap::new(MANIFEST_LIST_LIMIT),
             sst_details: LruMap::new(64),
             lsm_summaries: LruMap::new(128),
             activity_cache: LruMap::new(512),

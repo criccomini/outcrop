@@ -5,7 +5,6 @@ use axum::Json;
 use serde::Deserialize;
 use ulid::Ulid;
 
-use crate::convert;
 use crate::dto::{CompactionDto, CompactorStateDto, VersionedCompactionsDto};
 use crate::error::ApiError;
 use crate::routes::DbState;
@@ -60,22 +59,64 @@ pub async fn get_one(
 ) -> Result<Json<CompactionDto>, ApiError> {
     let ulid = Ulid::from_string(&ulid_str)
         .map_err(|_| ApiError::BadRequest(format!("invalid compaction ULID '{ulid_str}'")))?;
+    let id = ulid.to_string();
+    let find = |vc: &VersionedCompactionsDto| vc.compactions.iter().find(|c| c.id == id).cloned();
     let compaction = match params.version {
-        Some(v) => {
-            let id = ulid.to_string();
-            state
-                .compactions_version(v)
-                .await?
-                .and_then(|vc| vc.compactions.iter().find(|c| c.id == id).cloned())
-        }
-        None => state
-            .admin
-            .read_compaction(ulid, None)
+        Some(v) => state
+            .compactions_version(v)
             .await?
-            .map(|c| convert::compaction_dto(&c)),
+            .as_deref()
+            .and_then(find),
+        None => state
+            .compactor_state_dto()
+            .await?
+            .compactions
+            .as_ref()
+            .and_then(find),
     };
     match compaction {
         Some(c) => Ok(Json(c)),
         None => Err(ApiError::NotFound(format!("compaction {ulid} not found"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use slatedb::compactor::{CompactionSpec, SourceId};
+    use slatedb::object_store::memory::InMemory;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn live_job_uses_the_shared_snapshot_and_pinned_jobs_use_their_version() {
+        let store = Arc::new(InMemory::new());
+        let db = slatedb::Db::open("db", store.clone()).await.unwrap();
+        db.close().await.unwrap();
+        let state = Arc::new(AppState::new(
+            "db".into(),
+            "memory".into(),
+            store,
+            Duration::from_secs(60),
+        ));
+        let live = state.compactor_state_dto().await.unwrap();
+        let version = live.compactions.as_ref().unwrap().id;
+        let job = state
+            .admin
+            .submit_compaction(CompactionSpec::new(vec![SourceId::SortedRun(3)], 3))
+            .await
+            .unwrap();
+        let id = job.id().to_string();
+        let get = |version| {
+            get_one(
+                DbState(state.clone()),
+                Path(("default:db".into(), id.to_lowercase())),
+                Query(GetParams { version }),
+            )
+        };
+        // The new job is visible by version, but live reads share the still-valid
+        // snapshot taken by /compactor/state.
+        assert!(matches!(get(None).await, Err(ApiError::NotFound(_))));
+        assert_eq!(get(Some(version + 1)).await.unwrap().0.id, id);
     }
 }
