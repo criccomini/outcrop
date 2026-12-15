@@ -58,48 +58,6 @@ async function fetchJson<T>(url: string): Promise<T> {
   return res.json()
 }
 
-/** Poll interval for pages that track live DB state. */
-export const LIVE_REFETCH_MS = 10_000
-
-// All live queries (meta.live) refresh together on one heartbeat instead of
-// each query keeping its own staggered refetchInterval. That keeps the
-// header's countdown ring meaningful: one beat, one spin, one reset —
-// regardless of when individual pages mounted their queries.
-let liveTimer: ReturnType<typeof setTimeout> | undefined
-let nextLiveTickAt = 0
-let pollingClient: QueryClient | null = null
-
-/** When the next live-data heartbeat fires (ms since epoch). */
-export function getNextLiveTickAt(): number {
-  return nextLiveTickAt
-}
-
-function fireLiveTick(queryClient: QueryClient) {
-  void queryClient.invalidateQueries({
-    refetchType: 'active',
-    predicate: (q) => q.meta?.live === true,
-  })
-  scheduleLiveTick(queryClient)
-}
-
-function scheduleLiveTick(queryClient: QueryClient) {
-  clearTimeout(liveTimer)
-  nextLiveTickAt = Date.now() + LIVE_REFETCH_MS
-  liveTimer = setTimeout(() => fireLiveTick(queryClient), LIVE_REFETCH_MS)
-}
-
-/** Starts the heartbeat; idempotent (StrictMode double-invokes effects). */
-export function startLivePolling(queryClient: QueryClient): void {
-  if (pollingClient === queryClient) return
-  pollingClient = queryClient
-  scheduleLiveTick(queryClient)
-}
-
-/** Refreshes all live queries immediately and restarts the beat. */
-export function refreshLiveNow(queryClient: QueryClient): void {
-  fireLiveTick(queryClient)
-}
-
 function api(db: string): string {
   return `/api/dbs/${encodeURIComponent(db)}`
 }

@@ -274,7 +274,7 @@ export function SearchBar({ dbId }: { dbId: string }) {
   }, [open, setOpen])
 
   return (
-    <div ref={rootRef} className="relative hidden w-full max-w-sm md:block">
+    <div ref={rootRef} className="relative hidden w-full min-w-0 max-w-sm md:block">
       <form onSubmit={submit}>
         <input
           ref={inputRef}
@@ -302,7 +302,7 @@ export function SearchBar({ dbId }: { dbId: string }) {
 /**
  * Mobile search: a magnifier button in the header expanding into a
  * full-width overlay with an autofocused input — an inline bar can't fit
- * a 26-char ULID next to the hamburger, logo, and refresh dial.
+ * a 26-char ULID next to the hamburger, logo, and refresh controls.
  */
 export function MobileSearch({ dbId }: { dbId: string }) {
   const [expanded, setExpanded] = useState(false)

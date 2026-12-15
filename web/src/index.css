@@ -43,3 +43,9 @@ h3 {
   @apply font-serif text-ink-1;
   line-height: 1.2;
 }
+
+@keyframes countdown {
+  to {
+    transform: scaleX(0);
+  }
+}

@@ -333,7 +333,7 @@ function Layout() {
           with the divider as an outside shadow — so the two read as one
           continuous, aligned bar. */}
       <header className="sticky top-0 z-20">
-        <div className="flex h-14 items-center gap-3 bg-surface-1 px-4 shadow-[0_1px_0_0_var(--color-ink-7)]">
+        <div className="flex h-14 items-center gap-2 bg-surface-1 px-2.5 shadow-[0_1px_0_0_var(--color-ink-7)] sm:gap-3 sm:px-4">
           <button
             onClick={() => setNavOpen(true)}
             className="rounded-md p-1.5 text-ink-3 hover:bg-surface-2 hover:text-ink-1 lg:hidden"
@@ -351,13 +351,16 @@ function Layout() {
               <path d="M3 5h14M3 10h14M3 15h14" />
             </svg>
           </button>
-          <Link to="/" className="flex items-center lg:hidden">
+          <Link to="/" className="flex items-center md:shrink-0 lg:hidden">
             <img src="/img/logo-full.svg" alt="SlateDB" className="h-7" />
           </Link>
           {dbId && <SearchBar key={dbId} dbId={dbId} />}
-          <div className="ml-auto flex items-center gap-3">
+          <div className="ml-auto flex shrink-0 items-center gap-1.5 sm:gap-3">
             {dbId && (
-              <span className="hidden font-mono text-xs text-ink-4 md:inline lg:hidden">
+              <span
+                className="hidden max-w-32 truncate font-mono text-xs text-ink-4 md:inline lg:hidden"
+                title={`${store}:${dbLabel(route.path)}`}
+              >
                 {store}:{dbLabel(route.path)}
               </span>
             )}
