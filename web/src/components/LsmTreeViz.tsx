@@ -1,4 +1,4 @@
-import { Fragment, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
+import { Fragment, useCallback, useLayoutEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import type { LsmSummaryDto } from '../api/types'
 import { formatBytes } from '../lib/format'
 import { layoutLevels, type RangeBar, type SstLayout } from '../lib/lsm'
@@ -6,6 +6,7 @@ import { keyText, sstTitle } from '../lib/range'
 import { HelpTip } from './HelpTip'
 import { BucketSlice, CoverageStrip } from './LsmHistogram'
 import { Panel } from './Panel'
+import { SstTooltip, type SstAnchor } from './SstTooltip'
 import './LsmTreeViz.css'
 
 type Layout = ReturnType<typeof layoutLevels>
@@ -13,7 +14,8 @@ type Layout = ReturnType<typeof layoutLevels>
 interface ChartProps {
   layout: Layout
   active?: SstLayout
-  onPreview: (viewId: string) => void
+  onPreview: (viewId: string, anchor?: SstAnchor) => void
+  onDismiss: () => void
   onSelect: (ulid: string) => void
 }
 
@@ -27,6 +29,8 @@ export function LsmTreeViz({ summary, selected, onSelect }: TreeProps) {
   const { levels, bucket_keys } = summary
   const layout = useMemo(() => layoutLevels(levels, bucket_keys), [levels, bucket_keys])
   const [previewId, setPreviewId] = useState<string | null>(null)
+  const [anchor, setAnchor] = useState<SstAnchor | null>(null)
+  const onDismiss = useCallback(() => setAnchor(null), [])
 
   // A drawer link identifies a physical file. Keep the exact view the user
   // inspected when that file has several projections in the live summary.
@@ -36,7 +40,13 @@ export function LsmTreeViz({ summary, selected, onSelect }: TreeProps) {
     ? files.find((f) => f.sst.ulid === selected)
     : undefined
   const active = drawerFile ?? preview ?? files.find((f) => f.bounds) ?? files[0]
-  const chart = { layout, active, onPreview: setPreviewId, onSelect }
+  const chart: ChartProps = {
+    layout, active, onDismiss, onSelect,
+    onPreview(id, target) {
+      setPreviewId(id)
+      setAnchor(target ?? null)
+    },
+  }
 
   return (
     <div className="lsm-charts isolate space-y-4">
@@ -76,6 +86,9 @@ export function LsmTreeViz({ summary, selected, onSelect }: TreeProps) {
         </div>
         <SizeView {...chart} />
       </Panel>
+      {anchor && preview && !selected && (
+        <SstTooltip anchor={anchor} file={preview} onDismiss={onDismiss} />
+      )}
     </div>
   )
 }
@@ -97,12 +110,19 @@ function SstBar({
       type="button"
       className={`lsm-bar ${level.is_l0 ? 'lsm-l0' : ''} ${active ? 'is-active' : ''}`}
       style={style}
-      title={title}
       aria-label={`${level.label} · ${title}`}
       onPointerEnter={(e) => {
-        if (e.pointerType !== 'touch') chart.onPreview(sst.view_id)
+        if (e.pointerType !== 'touch') {
+          chart.onPreview(sst.view_id, { button: e.currentTarget, x: e.clientX })
+        }
       }}
-      onFocus={() => chart.onPreview(sst.view_id)}
+      onPointerLeave={chart.onDismiss}
+      onBlur={chart.onDismiss}
+      onFocus={(e) => {
+        if (e.currentTarget.matches(':focus-visible')) {
+          chart.onPreview(sst.view_id, { button: e.currentTarget })
+        }
+      }}
       onClick={() => {
         chart.onPreview(sst.view_id)
         chart.onSelect(sst.ulid)

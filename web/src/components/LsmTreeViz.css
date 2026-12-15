@@ -165,3 +165,32 @@
 @container (width < 16px) {
   .lsm-caption > span { display: none; }
 }
+
+.lsm-tooltip {
+  width: min(19rem, 100vw - 16px);
+  box-shadow: 0 8px 24px rgb(15 22 32 / 20%), 0 2px 6px rgb(15 22 32 / 12%);
+}
+
+.lsm-tooltip::before {
+  content: '';
+  position: absolute;
+  top: -5px;
+  left: var(--tip-x);
+  width: 10px;
+  height: 10px;
+  background: inherit;
+  transform: translateX(-50%) rotate(45deg);
+}
+
+.lsm-tooltip[data-side="above"]::before {
+  top: auto;
+  bottom: -5px;
+}
+
+.lsm-tooltip dd,
+.lsm-tooltip code {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
