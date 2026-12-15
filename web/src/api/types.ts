@@ -628,6 +628,12 @@ export interface components {
             compactor_epoch: number;
             /** Format: int64 */
             id: number;
+            /**
+             * Format: date-time
+             * @description Write time of this .compactions snapshot when available from the listing.
+             *     An observation of job state, not an exact worker timestamp.
+             */
+            last_modified?: string;
         };
         WalDto: {
             /** @description Newest first, ending at the requested ID and bounded by the limit. */

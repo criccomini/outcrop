@@ -380,6 +380,11 @@ pub struct CompactionDto {
 #[derive(Serialize, Clone, Debug, utoipa::ToSchema)]
 pub struct VersionedCompactionsDto {
     pub id: u64,
+    /// Write time of this .compactions snapshot when available from the listing.
+    /// An observation of job state, not an exact worker timestamp.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schema(nullable = false)]
+    pub last_modified: Option<DateTime<Utc>>,
     pub compactor_epoch: u64,
     pub compactions: Vec<CompactionDto>,
 }

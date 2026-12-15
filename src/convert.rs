@@ -244,6 +244,7 @@ pub fn compaction_dto(c: &slatedb::compactor::Compaction) -> CompactionDto {
 pub fn versioned_compactions_dto(vc: &slatedb::VersionedCompactions) -> VersionedCompactionsDto {
     VersionedCompactionsDto {
         id: vc.id(),
+        last_modified: None,
         compactor_epoch: vc.compactor_epoch(),
         compactions: vc.recent_compactions().map(compaction_dto).collect(),
     }

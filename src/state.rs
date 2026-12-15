@@ -725,17 +725,31 @@ impl AppState {
         &self,
         id: u64,
     ) -> Result<Option<Arc<VersionedCompactionsDto>>, ApiError> {
-        if let Some(cached) = self.compactions_by_id.get(&id) {
-            return Ok(Some(cached));
-        }
-        match self.admin.read_compactions(Some(id)).await? {
-            Some(version) => {
-                let dto = Arc::new(crate::convert::versioned_compactions_dto(&version));
-                self.compactions_by_id.put(id, dto.clone());
-                Ok(Some(dto))
+        self.load_compactions_version(id, None).await
+    }
+
+    async fn load_compactions_version(
+        &self,
+        id: u64,
+        last_modified: Option<DateTime<Utc>>,
+    ) -> Result<Option<Arc<VersionedCompactionsDto>>, ApiError> {
+        let mut dto = if let Some(cached) = self.compactions_by_id.get(&id) {
+            if last_modified.is_none() || cached.last_modified == last_modified {
+                return Ok(Some(cached));
             }
-            None => Ok(None),
-        }
+            // A point read or the live snapshot can populate the cache before
+            // the listing supplies the timestamp. Enrich it without another GET.
+            (*cached).clone()
+        } else {
+            let Some(version) = self.admin.read_compactions(Some(id)).await? else {
+                return Ok(None);
+            };
+            crate::convert::versioned_compactions_dto(&version)
+        };
+        dto.last_modified = last_modified;
+        let dto = Arc::new(dto);
+        self.compactions_by_id.put(id, dto.clone());
+        Ok(Some(dto))
     }
 
     /// Only list retained versions. A cached file that has since been GC'd
@@ -771,12 +785,16 @@ impl AppState {
         let end = end.unwrap_or_else(|| start.map_or(latest.id, |s| s.saturating_add(width)));
         let start = start.unwrap_or(0).max(end.saturating_sub(width));
         let upper = entries.partition_point(|e| e.id <= end);
+        let lower = entries[..upper].partition_point(|e| e.id < start);
+        let mut reads = stream::iter((lower..upper).rev().map(|i| {
+            let entry = &entries[i];
+            self.load_compactions_version(entry.id, Some(entry.last_modified))
+        }))
+        .buffered(4);
         let mut out = Vec::new();
-        for entry in entries[..upper].iter().rev().take_while(|e| e.id >= start) {
+        while let Some(version) = reads.try_next().await? {
             // GC may run between LIST and GET. Never cache a miss.
-            if let Some(dto) = self.compactions_version(entry.id).await? {
-                out.push(dto);
-            }
+            out.extend(version);
         }
         Ok(out)
     }
@@ -795,7 +813,9 @@ impl AppState {
                     .compactions()
                     .map(crate::convert::versioned_compactions_dto);
                 if let Some(dto) = &compactions {
-                    self.compactions_by_id.put(dto.id, Arc::new(dto.clone()));
+                    if self.compactions_by_id.get(&dto.id).is_none() {
+                        self.compactions_by_id.put(dto.id, Arc::new(dto.clone()));
+                    }
                 }
                 Ok::<_, ApiError>(CompactorStateDto {
                     manifest_id: view.manifest().id(),
@@ -873,15 +893,26 @@ mod tests {
         let state = AppState::new("db".into(), "memory".into(), store.clone(), Duration::ZERO);
         let before = state.compactions(None, None, 1).await.unwrap();
         let previous = &before[0];
+        let file = Path::from(format!("db/compactions/{:020}.compactions", previous.id));
+        let modified = store.head(&file).await.unwrap().last_modified;
+        assert_eq!(previous.last_modified, Some(modified));
 
         state
             .admin
             .submit_compaction(CompactionSpec::new(vec![SourceId::SortedRun(3)], 3))
             .await
             .unwrap();
+        // The version can first be read directly, without the listing.
+        let next = state
+            .compactions_version(previous.id + 1)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next.last_modified.is_none());
         let after = state.compactions(None, None, 2).await.unwrap();
         assert_eq!(after.len(), 2);
         assert_eq!(after[0].id, previous.id + 1);
+        assert!(after[0].last_modified.is_some());
         assert!(Arc::ptr_eq(previous, &after[1]));
 
         let bounded = state
@@ -890,13 +921,7 @@ mod tests {
             .unwrap();
         assert_eq!(bounded.len(), 1);
         assert!(Arc::ptr_eq(&bounded[0], &after[0]));
-        store
-            .delete(&Path::from(format!(
-                "db/compactions/{:020}.compactions",
-                previous.id
-            )))
-            .await
-            .unwrap();
+        store.delete(&file).await.unwrap();
         let retained = state.compactions(None, None, 2).await.unwrap();
         assert_eq!(retained.len(), 1);
         assert!(Arc::ptr_eq(&retained[0], &after[0]));
