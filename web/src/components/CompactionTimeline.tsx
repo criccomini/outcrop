@@ -20,7 +20,9 @@ interface Actions {
   onOpen: (row: JobHistory) => void
 }
 
-export function CompactionTimeline({ rows, now, ...actions }: Actions & { rows: JobHistory[]; now: number }) {
+export function CompactionTimeline({ rows, now, paused, onTogglePause, ...actions }: Actions & {
+  rows: JobHistory[]; now: number; paused: boolean; onTogglePause: () => void
+}) {
   const [seconds, setSeconds] = useState(30)
   const [selected, setSelected] = useState<number>()
   const [hover, setHover] = useState<string>()
@@ -32,12 +34,31 @@ export function CompactionTimeline({ rows, now, ...actions }: Actions & { rows: 
   const ticks = seconds === 10 ? 5 : 6
   const mobileTicks = seconds === 10 ? [0, 2, 5] : [0, 2, 4, 6]
   const wide = lanes.some(l => l.label.length > 5)
+  const playback = paused ? 'Resume' : 'Pause'
 
   return (
     <section aria-label="Compaction timeline" className="rounded-lg border border-ink-7/60 bg-surface-1 px-3 py-4 shadow-sm sm:px-5">
-      <div className="flex flex-wrap items-center justify-between gap-2 max-[380px]:[&_button]:min-w-8 max-[380px]:[&_button]:px-1.5">
+      <div className="flex items-center justify-between gap-2 max-[400px]:[&_button]:min-w-8 max-[400px]:[&_button]:px-1.5">
         <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">Compaction timeline</h2>
-        <SegmentedControl label="Timeline range" options={[10, 30, 60]} value={seconds} onChange={setSeconds} format={n => n === 60 ? '1m' : n + 's'} />
+        <div className="flex shrink-0 items-center gap-2 sm:gap-3">
+          <SegmentedControl label="Timeline range" options={[10, 30, 60]} value={seconds} onChange={setSeconds} format={n => n === 60 ? '1m' : n + 's'} />
+          {(hasHistory || paused) && (
+            <button
+              type="button" aria-label={playback + ' timeline'} title={playback + ' timeline'}
+              onClick={onTogglePause}
+              className={`inline-flex size-[34px] cursor-pointer items-center justify-center gap-1.5 rounded-lg border text-xs font-semibold focus-visible:outline-accent sm:w-23 ${
+                paused ? 'border-accent/30 bg-accent-low text-accent-high hover:border-accent' : 'border-ink-7 text-ink-3 hover:bg-surface-0'
+              }`}
+            >
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+                {paused ? <path d="M4 3a.8.8 0 0 1 1.2-.7l8 5a.8.8 0 0 1 0 1.4l-8 5A.8.8 0 0 1 4 13Z" /> : (
+                  <><rect x="3.5" y="2.5" width="3" height="11" rx="1" /><rect x="9.5" y="2.5" width="3" height="11" rx="1" /></>
+                )}
+              </svg>
+              <span className="hidden sm:inline">{playback}</span>
+            </button>
+          )}
+        </div>
       </div>
       {!hasHistory ? (
         <p className="py-6 text-sm text-ink-4">No timed job transitions in the retained versions.</p>
@@ -120,8 +141,10 @@ export function CompactionTimeline({ rows, now, ...actions }: Actions & { rows: 
           {at !== undefined && (
             <WorkerTimes {...actions} times={times} at={at} runs={runs} onSelect={setSelected} />
           )}
-          <p className="mt-2 border-t border-ink-7/70 pt-2.5 text-[11px] text-ink-4">
-            Times estimated from compaction version writes. Active jobs extend to now.
+          <p role="status" className="mt-2 border-t border-ink-7/70 pt-2.5 text-[11px] text-ink-4">
+            {paused ? (
+              <><span className="font-semibold text-accent-high">Paused at {clock.format(end)}.</span> The Jobs list is live.</>
+            ) : 'Times estimated from compaction version writes. Active jobs extend to now.'}
           </p>
         </>
       )}

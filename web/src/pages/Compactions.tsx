@@ -33,11 +33,12 @@ export default function Compactions() {
 
 function History({ versions }: { versions: VersionedCompactionsDto[] }) {
   const [now, setNow] = useState(Date.now)
+  const [paused, setPaused] = useState<{ history: JobHistory[]; now: number }>()
   const [segment, setSegment] = useState('')
   const [highlight, setHighlight] = useState<string>()
   const [page, setPage] = useState(0)
   const jobsPanel = useRef<HTMLElement>(null)
-  const [selected, setSelected] = useState<JobHistory>()
+  const [selected, setSelected] = useState<{ row: JobHistory; follow: boolean }>()
   const [comparison, setComparison] = useState<VersionedCompactionsDto[]>()
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
@@ -45,29 +46,37 @@ function History({ versions }: { versions: VersionedCompactionsDto[] }) {
   }, [])
 
   const history = useMemo(() => jobHistory(versions), [versions])
+  // Keep the frozen timeline filterable even as jobs age out of the live list.
   const segments = new Map(history.map(r => [r.segmentId, r.segment]))
+  for (const r of paused?.history ?? []) segments.set(r.segmentId, r.segment)
   const filter = segments.has(segment) ? segment : ''
-  const rows = filter ? history.filter(r => r.segmentId === filter) : history
+  const forSegment = (jobs: JobHistory[]) => filter ? jobs.filter(r => r.segmentId === filter) : jobs
+  const rows = forSegment(history)
   const active = rows.filter(r => r.live).length
   const offset = Math.max(0, Math.min(page, Math.ceil(rows.length / pageSize) - 1)) * pageSize
   const current = rows.slice(offset, offset + pageSize)
-  // Follow progress while the drawer is open. Keep its last snapshot if the
-  // job leaves the retained window before the user closes it.
-  const detail = selected && (history.find(r => r.job.id === selected.job.id) ?? { ...selected, live: false })
+  // Pin the drawer to its version when opened from the paused timeline or
+  // when a live job leaves the retained window.
+  const latest = selected?.follow && history.find(r => r.job.id === selected.row.job.id)
+  const detail = latest || (selected && { ...selected.row, live: false })
   function showPage(index: number) {
     setPage(index)
     jobsPanel.current?.focus({ preventScroll: true })
     jobsPanel.current?.scrollIntoView({ block: 'start' })
   }
-  function open(row: JobHistory) {
+  function open(row: JobHistory, follow = true) {
     setComparison(undefined)
     setHighlight(undefined)
-    setSelected(row)
+    setSelected({ row, follow })
   }
 
   return (
     <>
-      <CompactionTimeline rows={rows} now={now} highlight={highlight} onHighlight={setHighlight} onOpen={open} />
+      <CompactionTimeline
+        rows={paused ? forSegment(paused.history) : rows} now={paused?.now ?? now}
+        paused={!!paused} onTogglePause={() => setPaused(paused ? undefined : { history, now })}
+        highlight={highlight} onHighlight={setHighlight} onOpen={row => open(row, !paused)}
+      />
       <section ref={jobsPanel} tabIndex={-1} className="scroll-mt-16 rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm outline-none" aria-label="Compaction jobs">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-4 pb-2 sm:px-5">
           <div className="flex items-center gap-2">
@@ -97,7 +106,7 @@ function History({ versions }: { versions: VersionedCompactionsDto[] }) {
           <span>Started</span><span>Segment</span><span>Compaction</span><span>Last status</span><span className="text-right">Output</span>
         </div>
         {current.map(row => (
-          <JobRow key={row.job.id} row={row} now={now} selected={selected?.job.id === row.job.id}
+          <JobRow key={row.job.id} row={row} now={now} selected={selected?.row.job.id === row.job.id}
             hovered={highlight === row.job.id} onHighlight={setHighlight} onOpen={open} />
         ))}
         {!rows.length && <p className="p-5 text-sm text-ink-4">No jobs in the retained versions.</p>}
