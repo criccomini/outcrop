@@ -1,8 +1,10 @@
 import type { ActivityDto, DiffSummaryDto, ManifestIdDto, ManifestSummaryDto } from '../api/types'
 import { classify } from './feed.ts'
 import { formatBytes } from './format.ts'
+import { timeBars, type ChartRange } from './timeBars.ts'
 
 export const historyLimit = 50
+const maxChartVersions = 499
 export const metrics = {
   l0_count: 'L0 SSTs',
   sorted_run_count: 'Runs',
@@ -77,9 +79,9 @@ function describe(d: DiffSummaryDto): Pick<HistoryRow, 'kind' | 'title' | 'detai
 
 // The two live queries can be a poll apart. Match both IDs and never infer a
 // single flush or compaction across a gap in the retained versions.
-export function manifestHistory(versions: ManifestSummaryDto[], activity: ActivityDto[]): HistoryRow[] {
+export function manifestHistory(versions: ManifestSummaryDto[], activity: ActivityDto[], limit = historyLimit): HistoryRow[] {
   const transitions = new Map(activity.map(t => [t.b, t]))
-  return versions.slice(0, historyLimit).map((version, i) => {
+  return versions.slice(0, limit).map((version, i) => {
     const previous = versions[i + 1]
     if (!previous) return { version, kind: 'other', title: 'Oldest retained manifest' }
     const transition = transitions.get(version.id)
@@ -124,40 +126,52 @@ export function comparePair(versions: ManifestSummaryDto[], from: number, to: nu
   }
 }
 
-/** Equal slots keep versions individually selectable even at identical write times. */
-export function historyLayout(versions: ManifestSummaryDto[], metric: Metric, width: number) {
-  const raw = versions.map(m => m[metric])
+// Use the cheap timestamp listing to size a single bounded summary request.
+// Fetch in page-sized steps to keep query keys stable as the window slides.
+// Reserve one predecessor for the oldest change, even at the API's 500 cap.
+export function historyWindow(ids: ManifestIdDto[], end: number | undefined, range: ChartRange) {
+  let last = ids.length - 1
+  if (end !== undefined) while (last >= 0 && ids[last].id > end) last--
+  const available = ids.slice(Math.max(0, last - maxChartVersions), last + 1)
+  const times = available.map(m => Date.parse(m.last_modified))
+  const start = range === 'All' ? -Infinity : Math.max(...times) - range * 1000
+  const first = times.findIndex(time => time > start)
+  const count = first < 0 ? 0 : times.length - first
+  const pages = Math.max(1, Math.ceil(count / historyLimit))
+  return { limit: Math.min(maxChartVersions, pages * historyLimit), clipped: count > maxChartVersions }
+}
+
+export function historyLayout(rows: HistoryRow[], metric: Metric, range: ChartRange, width: number) {
+  const timed = rows.flatMap(row => {
+    const { id, last_modified } = row.version
+    if (!last_modified) return []
+    const time = Date.parse(last_modified)
+    return Number.isFinite(time) ? [{ row, id, time, written: last_modified }] : []
+  })
+  const end = timed.length ? Math.max(...timed.map(p => p.time)) : 0
+  const layout = timeBars(timed, end, range, width)
+  const max = Math.max(0, ...layout.bars.map(bar => bar.row.version[metric]))
   const bytes = metric === 'est_total_bytes'
-  const max = Math.max(...raw, 0)
   const unit = bytes ? Math.min(5, Math.floor(Math.log2(Math.max(1, max)) / 10)) : 0
   const divisor = 1024 ** unit
   const high = max / divisor
-  // Bar heights share a zero baseline. Round the step up for at most four
-  // intervals, with whole numbers for counts and fractional ticks for sizes.
   const desired = Math.max(1 / divisor, high / 4)
   const magnitude = Math.floor(Math.log10(desired))
   const base = 10 ** magnitude
   const step = base * [1, 2, 3, 4, 5, 8, 10].find(n => n * base >= desired)!
-  const span = Math.max(1, Math.ceil(high / step))
-  const format = (value: number, digits: number) => value.toLocaleString(undefined, { maximumFractionDigits: digits })
-  const ticks = Array.from({ length: span + 1 }, (_, i) => ({
-    label: format(i * step, Math.max(0, -magnitude)), fraction: i / span,
+  const top = Math.max(step * 3.5, high * 1.08)
+  const axis = new Intl.NumberFormat(undefined, {
+    notation: high >= 1000 ? 'compact' : 'standard', maximumFractionDigits: 1,
+  })
+  const display = new Intl.NumberFormat(undefined, { maximumFractionDigits: unit ? 3 : 0 })
+  const ticks = Array.from({ length: Math.floor(top / step) + 1 }, (_, i) => ({
+    value: axis.format(i * step),
+    fraction: i * step / top,
   }))
-  const left = Math.max(bytes ? 35 : 24, ...ticks.map(t => t.label.length * 7 + 9))
-  const right = Math.max(left + 1, width - 8)
-  const slot = (right - left) / Math.max(versions.length, 1)
-  const points = versions.map((version, i) => ({
-    version,
-    x: right - (i + 0.5) * slot,
-    fraction: raw[i] / divisor / (step * span),
-    value: format(raw[i] / divisor, bytes && unit ? 3 : 0),
-  }))
-  const spacing = Math.max(82, ...versions.map(m => String(m.id).length * 7 + 25))
-  const intervals = Math.min(7, versions.length - 1, Math.max(1, Math.floor((right - left) / spacing)))
-  const labels = Array.from({ length: intervals + 1 }, (_, i) =>
-    points[Math.round(i * (versions.length - 1) / Math.max(intervals, 1))])
-  function nearest(x: number) {
-    return points[Math.max(0, Math.min(points.length - 1, Math.floor((right - x) / slot)))]
-  }
-  return { points, labels, ticks, left, right, slot, nearest, unit: bytes ? ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][unit] : '' }
+  const bars = layout.bars.map(bar => {
+    const value = bar.row.version[metric] / divisor
+    return { ...bar, fraction: value / top, value: display.format(value) }
+  })
+  const countUnit = metric === 'sorted_run_count' ? 'Runs' : metric === 'checkpoint_count' ? 'Count' : 'SSTs'
+  return { ...layout, bars, ticks, unit: bytes ? ['B', 'KiB', 'MiB', 'GiB', 'TiB', 'PiB'][unit] : countUnit }
 }

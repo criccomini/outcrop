@@ -1,4 +1,4 @@
-import { keepPreviousData, useQuery } from '@tanstack/react-query'
+import { keepPreviousData, useQueries, useQuery } from '@tanstack/react-query'
 import type { QueryClient } from '@tanstack/react-query'
 import { findCompactionVersion } from '../lib/compactions'
 import { useDbId } from '../lib/dbroute'
@@ -165,20 +165,43 @@ export function useManifestIds() {
   })
 }
 
-export function useActivity(limit = 20, end?: number) {
-  const db = useDbId()
-  return useQuery<ActivityDto[], ApiRequestError>({
+function activityQuery(db: string, limit: number, end?: number) {
+  return {
     queryKey: [db, 'activity', limit, end],
-    queryFn: () => fetchJson(`${api(db)}/activity?limit=${limit}${end === undefined ? '' : `&end=${end}`}`),
+    queryFn: () => fetchJson<ActivityDto[]>(`${api(db)}/activity?limit=${limit}${end === undefined ? '' : `&end=${end}`}`),
     meta: { live: true },
+  }
+}
+
+export function useActivity(limit = 20, end?: number) {
+  return useQuery<ActivityDto[], ApiRequestError>(activityQuery(useDbId(), limit, end))
+}
+
+// Activity caps each request at 200 transitions. Continue at the next
+// retained version ID, since garbage collection can leave gaps in the IDs.
+export function useHistoryActivity(versions: ManifestSummaryDto[], limit: number, end?: number) {
+  const db = useDbId()
+  const queries = []
+  for (let i = 0; i < limit && versions[i + 1]; i += 200) {
+    queries.push(activityQuery(db, Math.min(200, limit - i), i ? versions[i].id : end))
+  }
+  return useQueries({
+    queries,
+    combine: results => ({
+      data: results.flatMap(r => r.data ?? []),
+      isError: results.some(r => r.isError),
+    }),
   })
 }
 
-export function useManifests(limit = 50, end?: number) {
+export function useManifests(limit = 50, end?: number, enabled = true) {
   const db = useDbId()
   return useQuery<ManifestSummaryDto[], ApiRequestError>({
     queryKey: [db, 'manifests', limit, end],
+    enabled,
     queryFn: () => fetchJson(`${api(db)}/manifests?limit=${limit}${end === undefined ? '' : `&end=${end}`}`),
+    placeholderData: (previous, query) =>
+      query?.queryKey[0] === db && query.queryKey[3] === end ? previous : undefined,
     meta: { live: true },
   })
 }

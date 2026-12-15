@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react'
 import { useWal } from '../api/client'
 import type { WalDto, WalSstDto } from '../api/types'
 import { QueryGate } from '../components/QueryGate'
-import { SegmentedControl } from '../components/SegmentedControl'
+import { ChartLegend, ChartRangeControl, rangeLabel } from '../components/TimeBarChart'
 import { WalChart } from '../components/WalChart'
 import { WalFiles } from '../components/WalFiles'
 import { WalSstDrawer } from '../components/WalSstDrawer'
@@ -10,7 +10,6 @@ import { formatBytes } from '../lib/format'
 import { walAge, type WalRange } from '../lib/wal'
 
 const card = 'rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm'
-const rangeLabel = (s: WalRange) => s === 'All' ? s : s < 60 ? `${s}s` : `${s / 60}m`
 const count = (n: number) => `${n.toLocaleString()} ${n === 1 ? 'file' : 'files'}`
 
 export default function Wal() {
@@ -76,31 +75,22 @@ function WalView({ wal, range, onRange }: { wal: WalDto; range: WalRange; onRang
         <div className="border-t border-ink-7 px-3.5 py-3 sm:px-5 sm:py-4">
           <div className="flex flex-wrap items-center justify-between gap-1 max-[360px]:[&_button]:min-w-8 max-[360px]:[&_button]:px-1">
             <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">WAL file sizes</h2>
-            <SegmentedControl<WalRange>
+            <ChartRangeControl
               label="WAL time range"
-              options={[...wal.write_stats.map((s) => s.seconds), 'All']}
+              seconds={wal.write_stats.map(s => s.seconds)}
               value={range}
-              format={rangeLabel}
               onChange={onRange}
             />
           </div>
           <WalChart wal={wal} stats={range === 'All' ? undefined : stats} onSelect={setSelected} />
-          <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3 sm:gap-x-4 sm:text-xs">
+          <ChartLegend lastWrite={wal.last_write_at && walAge(wal.last_write_at, now)}>
             <span className="inline-flex items-center gap-1.5">
               <i className="size-2 rounded-xs bg-ink-5/85 sm:size-2.5" />In LSM
             </span>
             <span className="inline-flex items-center gap-1.5">
               <i className="size-2 rounded-xs bg-accent sm:size-2.5" />To replay
             </span>
-            {wal.last_write_at && (
-              <span className="ml-auto inline-flex items-center gap-1.5 text-ink-4">
-                <svg className="hidden sm:block" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
-                  <circle cx="12" cy="12" r="9" /><path d="M12 6v6l4 2" />
-                </svg>
-                Last write {walAge(wal.last_write_at, now)}
-              </span>
-            )}
-          </div>
+          </ChartLegend>
         </div>
       </section>
       <section className={card} aria-label="WAL files">

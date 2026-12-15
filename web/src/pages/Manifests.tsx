@@ -1,22 +1,21 @@
 import { useMemo, useRef, useState } from 'react'
 import { Link } from 'react-router-dom'
-import { useActivity, useManifestIds, useManifests } from '../api/client'
+import { useHistoryActivity, useManifestIds, useManifests } from '../api/client'
 import type { ManifestIdDto, ManifestSummaryDto } from '../api/types'
 import { ManifestChanges, ManifestPager } from '../components/ManifestChanges'
 import { ManifestDrawer } from '../components/ManifestDrawer'
 import { ManifestHistoryChart } from '../components/ManifestHistoryChart'
+import { ChartRangeControl } from '../components/TimeBarChart'
+import type { ChartRange } from '../lib/timeBars'
 import { QueryGate } from '../components/QueryGate'
 import { SegmentedControl } from '../components/SegmentedControl'
 import { useDbPath } from '../lib/dbroute'
 import {
-  comparePair, historyLimit, manifestHistory, manifestPage, metrics, signedChange,
+  comparePair, historyLimit, manifestHistory, manifestPage, historyWindow, metrics, signedChange,
   type ChangeKind, type HistoryRow, type Metric,
 } from '../lib/manifestHistory'
 
 const card = 'rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm'
-const rangeFormat = new Intl.DateTimeFormat(undefined, {
-  month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit',
-})
 const metricKeys = Object.keys(metrics) as Metric[]
 
 export default function Manifests() {
@@ -24,9 +23,11 @@ export default function Manifests() {
   const [metric, setMetric] = useState<Metric>('l0_count')
   const [filter, setFilter] = useState<ChangeKind>()
   const heading = useRef<HTMLHeadingElement>(null)
-  const query = useManifests(historyLimit + 1, end)
-  const activity = useActivity(historyLimit, end)
+  const [range, setRange] = useState<ChartRange>(180)
   const ids = useManifestIds()
+  const { limit, clipped } = useMemo(() => historyWindow(ids.data ?? [], end, range), [ids.data, end, range])
+  const query = useManifests(limit + 1, end, !ids.isPending)
+  const activity = useHistoryActivity(query.data ?? [], limit, end)
 
   function changePage(id?: number) {
     setEnd(id)
@@ -42,6 +43,7 @@ export default function Manifests() {
           {versions => versions.length ? (
             <ManifestHistory
               key={end ?? 'latest'} latest={versions} activity={activity}
+              range={range} onRange={setRange} limit={limit} clipped={clipped}
               metric={metric} onMetric={setMetric} filter={filter} onFilter={setFilter}
               ids={ids.data ?? []} end={end} onPage={changePage}
             />
@@ -57,9 +59,15 @@ export default function Manifests() {
   )
 }
 
-function ManifestHistory({ latest, activity, metric, onMetric, filter, onFilter, ids, end, onPage }: {
+function ManifestHistory({
+  latest, activity, metric, onMetric, range, onRange, limit, clipped, filter, onFilter, ids, end, onPage,
+}: {
   latest: ManifestSummaryDto[]
-  activity: ReturnType<typeof useActivity>
+  activity: ReturnType<typeof useHistoryActivity>
+  range: ChartRange
+  onRange: (range: ChartRange) => void
+  limit: number
+  clipped: boolean
   metric: Metric
   onMetric: (metric: Metric) => void
   filter?: ChangeKind
@@ -71,8 +79,8 @@ function ManifestHistory({ latest, activity, metric, onMetric, filter, onFilter,
   const dbPath = useDbPath()
   const live = useMemo(() => ({
     versions: latest,
-    rows: manifestHistory(latest, activity.data ?? []),
-  }), [latest, activity.data])
+    rows: manifestHistory(latest, activity.data, limit),
+  }), [latest, activity.data, limit])
 
   // Keep an explicitly chosen pair or an open drawer stable across polls.
   // The suggested comparison does not select a row.
@@ -85,9 +93,16 @@ function ManifestHistory({ latest, activity, metric, onMetric, filter, onFilter,
   const [focus, setFocus] = useState<number>()
   const history = drawer?.history ?? pair?.history ?? live
   const { rows, versions } = history
+  // A comparison freezes its versions across polls. Widening the time window
+  // can still reveal older writes without moving either comparison endpoint.
+  const chartRows = useMemo(() => {
+    if (history === live || rows.length >= limit) return rows
+    const oldest = rows.at(-1)!.version.id
+    return rows.concat(live.rows.filter(row => row.version.id < oldest))
+  }, [history, rows, live, limit])
   const from = pair?.from ?? versions[1]
   const to = pair?.to ?? versions[0]
-  const times = rows.flatMap(r => r.version.last_modified ? [Date.parse(r.version.last_modified)] : [])
+  const page = rows.slice(0, historyLimit)
 
   function open(row: HistoryRow) {
     setFocus(undefined)
@@ -98,25 +113,10 @@ function ManifestHistory({ latest, activity, metric, onMetric, filter, onFilter,
     <>
       {from && (
         <section className={card} aria-label="Manifest history">
-          <div className="px-3.5 pt-3.5 sm:px-5 sm:pt-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <div className="flex items-center gap-2">
-                  <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">Manifest history</h2>
-                  {pair && (
-                    <button
-                      className="cursor-pointer rounded-full bg-accent-low px-2 py-0.5 text-[11px] font-semibold text-accent-high hover:underline"
-                      onClick={() => { setPair(undefined); setFocus(undefined); setDrawer(undefined) }}
-                    >Reset</button>
-                  )}
-                </div>
-                {times.length > 0 && (
-                  <p className="mt-1 text-[11px] text-ink-4 sm:text-xs">
-                    {rangeFormat.formatRange(Math.min(...times), Math.max(...times))}
-                  </p>
-                )}
-              </div>
-              <div className="max-sm:w-full max-sm:[&_button]:min-w-0 max-sm:[&_button]:grow max-sm:[&_button]:px-1 max-sm:[&_button]:text-[11px] max-[360px]:[&_button]:text-[10px]">
+          <div className="px-3.5 py-3 sm:px-5 sm:py-4">
+            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2 max-[380px]:gap-x-1 max-[380px]:[&_button]:min-w-7 max-[380px]:[&_button]:px-1">
+              <h2 className="font-sans! text-sm font-semibold tracking-tight max-[360px]:text-[13px] sm:text-base">Manifest history</h2>
+              <div className="ml-auto max-lg:order-last max-lg:w-full max-lg:[&_button]:min-w-0 max-lg:[&_button]:grow max-sm:[&_button]:px-1 max-sm:[&_button]:text-[11px] max-[360px]:[&_button]:text-[10px]">
                 <SegmentedControl
                   label="Chart metric"
                   options={metricKeys}
@@ -125,15 +125,23 @@ function ManifestHistory({ latest, activity, metric, onMetric, filter, onFilter,
                   onChange={onMetric}
                 />
               </div>
+              <ChartRangeControl label="Manifest time range" value={range} onChange={onRange} />
             </div>
             <ManifestHistoryChart
-              rows={rows} metric={metric} from={pair?.from.id} to={pair?.to.id} filter={filter}
+              rows={chartRows} metric={metric} range={range} clipped={clipped} live={!pair && end === undefined}
+              compare={pair && { from: pair.from.id, to: pair.to.id }} filter={filter}
               focus={focus} onFocus={setFocus} onSelect={open}
             />
           </div>
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-b-lg border-t border-ink-7 bg-surface-0/70 px-3 py-2.5 sm:px-5 sm:py-3">
             <ComparisonPicker versions={versions} from={from} to={to} onChange={(a, b) => setPair({ history, from: a, to: b })} />
             <div className="flex items-center gap-5">
+              {pair && (
+                <button
+                  className="cursor-pointer rounded-full bg-accent-low px-2 py-0.5 text-[11px] font-semibold text-accent-high hover:underline"
+                  onClick={() => { setPair(undefined); setFocus(undefined); setDrawer(undefined) }}
+                >Reset</button>
+              )}
               <div className="hidden text-xs text-ink-4 md:block">
                 {metricKeys.filter(k => to[k] !== from[k]).slice(0, 2).map(k => (
                   <span key={k} className="not-first:before:mx-2 not-first:before:content-['·']">
@@ -154,7 +162,7 @@ function ManifestHistory({ latest, activity, metric, onMetric, filter, onFilter,
       )}
       <section className={card} aria-label="Version changes">
         <ManifestChanges
-          rows={rows} selected={drawer?.row.version.id} filter={filter} onFilter={onFilter}
+          rows={page} selected={drawer?.row.version.id} filter={filter} onFilter={onFilter}
           focus={focus} onFocus={setFocus} onOpen={open} activityError={activity.isError}
         />
         <ManifestPager {...manifestPage(versions, ids, end)} latest={end === undefined} onPage={onPage} />

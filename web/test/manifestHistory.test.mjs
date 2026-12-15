@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { walLayout } from '../src/lib/wal.ts'
 import {
-  comparePair, historyLayout, historyLimit, manifestHistory, manifestPage, metrics, signedChange,
+  comparePair, historyLayout, historyLimit, historyWindow, manifestHistory, manifestPage, metrics, signedChange,
 } from '../src/lib/manifestHistory.ts'
 
 const versions = [5916, 5915, 5914, 5913].map((id, i) => ({
@@ -102,54 +103,112 @@ test('older pages stay anchored through writes and missing or pruned listing ent
   assert.equal(manifestPage(page.slice(1), ids.filter(v => v.id !== anchor), anchor).range, '51–100 of 119')
 })
 
-test('equal write times and missing IDs each have their own selectable version slot', () => {
-  const data = [...versions, { ...versions[0], id: 12 }]
+const start = Date.parse('2026-12-15T17:45:00.000Z')
+const sequence = (n, interval = 1000) => Array.from({ length: n }, (_, i) => ({
+  ...versions[0], id: i + 1, last_modified: new Date(start + i * interval).toISOString(),
+}))
+
+test('the same writes get the same clock ticks and bar geometry on Manifests and WAL', () => {
+  const ids = sequence(180).reverse()
+  const rows = manifestHistory(ids, [], ids.length)
+  const files = ids.map(v => ({ ...v, size_bytes: 1024 }))
+  const geometry = layout => layout.bars.map(({ id, x, width }) => [id, x, width])
   for (const width of [260, 1040]) {
-    const { points, nearest, slot, labels } = historyLayout(data, 'l0_count', width)
-    for (const [i, p] of points.entries()) {
-      assert.equal(nearest(p.x - slot * 0.49).version, data[i])
-      assert.equal(nearest(p.x + slot * 0.49).version, data[i])
+    for (const range of [30, 60, 180, 'All']) {
+      const history = historyLayout(rows, 'l0_count', range, width)
+      const wal = walLayout(files, 178, Date.parse(ids[0].last_modified), range, width)
+      assert.deepEqual(history.labels, wal.labels)
+      assert.deepEqual(geometry(history), geometry(wal))
     }
-    assert.equal(nearest(-10), points.at(-1))
-    assert.equal(nearest(width + 1), points[0])
-    assert.equal(labels[0], points[0])
-    assert.equal(labels.at(-1), points.at(-1))
+  }
+})
+
+test('chart windows follow the newest timestamp on each page independently of 50-row pagination', () => {
+  const ids = sequence(350)
+  for (const end of [undefined, 233, 33]) {
+    for (const range of [30, 60, 180, 'All']) {
+      const { limit, clipped } = historyWindow(ids, end, range)
+      assert.equal(clipped, false)
+      const page = ids.slice(0, end).reverse().slice(0, limit + 1)
+      const rows = manifestHistory(page, [], limit)
+      const chart = historyLayout(rows, 'l0_count', range, 1040)
+      const newest = end ?? ids.length
+      const count = range === 'All' ? newest : Math.min(newest, range)
+      assert.equal(chart.bars.length, count)
+      assert.equal(chart.bars.at(-1).id, newest)
+      assert.equal(chart.bars[0].id, newest - count + 1)
+      assert.equal(chart.bars[0].row.previous?.id, newest > count ? newest - count : undefined)
+      assert.equal(manifestPage(page, ids, end).older, newest > historyLimit ? newest - historyLimit : undefined)
+      assert.ok(chart.labels.every(l => l.text.includes(':') && !l.text.includes('#')))
+    }
+  }
+})
+
+test('chart reads are bounded at 500 summaries including a predecessor', () => {
+  const ids = sequence(1000, 10)
+  assert.deepEqual(historyWindow(ids, undefined, 'All'), { limit: 499, clipped: true })
+  assert.deepEqual(historyWindow(ids, undefined, 180), { limit: 499, clipped: true })
+  assert.deepEqual(historyWindow(ids, 0, 180), { limit: 50, clipped: false })
+  assert.deepEqual(historyWindow([], undefined, 'All'), { limit: 50, clipped: false })
+})
+
+test('equal and near-simultaneous writes stay selectable in chronological order across retention gaps', () => {
+  const data = [...versions, { ...versions[0], id: 12, last_modified: '2026-12-14T01:15:00Z' }]
+  data[0] = { ...data[0], last_modified: '2026-12-15T05:03:45.002Z' }
+  for (const width of [260, 1040]) {
+    const { bars, nearest, gaps } = historyLayout(manifestHistory(data, []), 'l0_count', 'All', width)
+    assert.deepEqual(bars.map(b => b.id), [12, 5913, 5914, 5915, 5916])
+    assert.equal(gaps.length, 1)
+    assert.equal(nearest(gaps[0].x + gaps[0].width / 2), undefined)
+    for (const bar of bars) {
+      assert.equal(nearest(bar.x), bar.id)
+      assert.ok(bar.width > 0 && bar.x >= 0 && bar.x <= width)
+    }
   }
 })
 
 test('each metric uses proportional bars from zero, with precise sizes in the tooltip', () => {
   for (const metric of Object.keys(metrics)) {
-    const { ticks, points } = historyLayout(versions, metric, 1000)
-    assert.deepEqual(ticks[0], { label: '0', fraction: 0 })
-    assert.equal(ticks.at(-1).fraction, 1)
-    const scale = points[0].fraction / versions[0][metric]
+    const { ticks, bars } = historyLayout(manifestHistory(versions, []), metric, 180, 1000)
+    assert.deepEqual(ticks[0], { value: '0', fraction: 0 })
+    const scale = bars[0].fraction / bars[0].row.version[metric]
     assert.ok(scale > 0)
-    for (const p of points) {
-      assert.ok(p.fraction <= 1)
-      assert.ok(Math.abs(p.fraction - p.version[metric] * scale) < 1e-12)
+    for (const bar of bars) {
+      assert.ok(bar.fraction <= 1)
+      assert.ok(Math.abs(bar.fraction - bar.row.version[metric] * scale) < 1e-12)
     }
   }
-  const sizes = historyLayout(versions.slice(0, 2), 'est_total_bytes', 340)
+  const sizes = historyLayout(manifestHistory(versions.slice(0, 2), []), 'est_total_bytes', 180, 340)
   assert.equal(sizes.unit, 'MiB')
-  assert.notEqual(sizes.points[0].value, sizes.points[1].value)
+  assert.notEqual(sizes.bars[0].value, sizes.bars[1].value)
 })
 
-test('a compaction that empties L0 keeps a selectable slot on a full phone chart', () => {
-  const data = Array.from({ length: historyLimit }, (_, i) => ({ id: 100 - i, l0_count: i === 24 ? 0 : 28 }))
-  const { points, nearest, slot, ticks } = historyLayout(data, 'l0_count', 260)
-  assert.equal(points[24].fraction, 0)
-  assert.equal(points[24].value, '0')
-  assert.equal(nearest(points[24].x + slot * 0.49).version, data[24])
-  assert.equal(nearest(points[24].x - slot * 0.49).version, data[24])
-  assert.deepEqual(ticks.map(t => t.label), ['0', '8', '16', '24', '32'])
+test('a compaction that empties L0 keeps a selectable bar on a phone', () => {
+  const data = sequence(80).reverse()
+  data[24].l0_count = 0
+  const { bars, nearest } = historyLayout(manifestHistory(data, [], 80), 'l0_count', 180, 260)
+  const bar = bars.find(b => b.id === data[24].id)
+  assert.equal(bar.fraction, 0)
+  assert.equal(bar.value, '0')
+  assert.equal(nearest(bar.x + bar.width / 2), bar.id)
+  assert.equal(nearest(bar.x - bar.width / 2), bar.id)
+  assert.equal(nearest(5), undefined)
 })
 
-test('empty, zero and flat series have finite scales and distinct tick labels', () => {
+test('empty, undated, zero and flat series have finite scales and distinct tick labels', () => {
   for (const n of [0, 1, 12, 1023, 1024, 2 ** 41]) {
-    const chart = historyLayout([{ est_total_bytes: n }], 'est_total_bytes', 320)
-    assert.ok(chart.points[0].fraction >= 0 && chart.points[0].fraction <= 1)
-    assert.equal(new Set(chart.ticks.map(t => t.label)).size, chart.ticks.length)
+    const rows = manifestHistory([{ ...versions[0], est_total_bytes: n }], [])
+    const chart = historyLayout(rows, 'est_total_bytes', 180, 320)
+    assert.ok(chart.bars[0].fraction >= 0 && chart.bars[0].fraction <= 1)
+    assert.equal(new Set(chart.ticks.map(t => t.value)).size, chart.ticks.length)
     assert.ok(chart.ticks.length >= 2 && chart.ticks.length <= 5)
   }
-  assert.equal(historyLayout([], 'sst_count', 320).nearest(0), undefined)
+  const large = manifestHistory([{ ...versions[0], sst_count: 2000 }], [])
+  const { ticks } = historyLayout(large, 'sst_count', 180, 320)
+  assert.equal(new Set(ticks.map(t => t.value)).size, ticks.length)
+  for (const rows of [[], manifestHistory([{ id: 17 }], [])]) {
+    const chart = historyLayout(rows, 'sst_count', 'All', 320)
+    assert.equal(chart.nearest(0), undefined)
+    assert.equal(chart.bars.length, 0)
+  }
 })
