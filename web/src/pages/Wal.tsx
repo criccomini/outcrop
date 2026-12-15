@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useWal } from '../api/client'
-import type { WalDto } from '../api/types'
+import type { WalDto, WalSstDto } from '../api/types'
 import { QueryGate } from '../components/QueryGate'
 import { SegmentedControl } from '../components/SegmentedControl'
 import { WalChart } from '../components/WalChart'
-import { WalFiles, type WalPosition } from '../components/WalFiles'
+import { WalFiles } from '../components/WalFiles'
+import { WalSstDrawer } from '../components/WalSstDrawer'
 import { formatBytes } from '../lib/format'
 import { walAge, type WalRange } from '../lib/wal'
 
@@ -38,16 +39,14 @@ function WalView({ wal, range, onRange }: { wal: WalDto; range: WalRange; onRang
   // GC can remove most of the older history. Keep the recent rate for All.
   const seconds = range === 'All' ? 180 : range
   const stats = wal.write_stats.find((s) => s.seconds === seconds) ?? wal.write_stats[0]
-  const [position, setPosition] = useState<WalPosition>({})
+  // A chart bar can represent a file outside the current page. Keep its
+  // metadata while the live manifest and replay watermark advance.
+  const [selected, setSelected] = useState<WalSstDto>()
   const [now, setNow] = useState(Date.now)
   useEffect(() => {
     const timer = window.setInterval(() => setNow(Date.now()), 1000)
     return () => window.clearInterval(timer)
   }, [])
-  const select = useCallback((id: number) => {
-    const index = wal.entries.findIndex((file) => file.id === id)
-    setPosition({ anchor: index < 0 ? id : wal.entries[Math.max(0, index - 2)].id, open: id })
-  }, [wal.entries])
   const rate = stats.bytes / stats.seconds
   const frequency = stats.count === stats.seconds ? '1 file/s' : `${(stats.count / stats.seconds).toFixed(2)} files/s`
   return (
@@ -85,7 +84,7 @@ function WalView({ wal, range, onRange }: { wal: WalDto; range: WalRange; onRang
               onChange={onRange}
             />
           </div>
-          <WalChart wal={wal} stats={range === 'All' ? undefined : stats} onSelect={select} />
+          <WalChart wal={wal} stats={range === 'All' ? undefined : stats} onSelect={setSelected} />
           <div className="mt-2 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-ink-3 sm:gap-x-4 sm:text-xs">
             <span className="inline-flex items-center gap-1.5">
               <i className="size-2 rounded-xs bg-ink-5/85 sm:size-2.5" />In LSM
@@ -105,8 +104,11 @@ function WalView({ wal, range, onRange }: { wal: WalDto; range: WalRange; onRang
         </div>
       </section>
       <section className={card} aria-label="WAL files">
-        <WalFiles wal={wal} now={now} position={position} onChange={setPosition} />
+        <WalFiles wal={wal} now={now} selectedId={selected?.id} onSelect={setSelected} />
       </section>
+      {selected && (
+        <WalSstDrawer entry={selected} wal={wal} now={now} onClose={() => setSelected(undefined)} />
+      )}
     </div>
   )
 }

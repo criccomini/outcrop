@@ -1,5 +1,5 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
-import type { WalDto, WalWriteStatsDto } from '../api/types'
+import type { WalDto, WalSstDto, WalWriteStatsDto } from '../api/types'
 import { useEscape, ESCAPE_SOFT } from '../lib/escape'
 import { formatBytes, formatDuration } from '../lib/format'
 import { walLayout } from '../lib/wal'
@@ -19,7 +19,7 @@ export const WalChart = memo(function WalChart({
 }: {
   wal: WalDto
   stats?: WalWriteStatsDto
-  onSelect: (id: number) => void
+  onSelect: (file: WalSstDto) => void
 }) {
   const plot = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState(1)
@@ -48,7 +48,7 @@ export const WalChart = memo(function WalChart({
     nearest(e.clientX - e.currentTarget.getBoundingClientRect().left - left)
 
   // A poll landing between pointer down and up must not select a different file.
-  const pressed = useRef<number>()
+  const pressed = useRef<WalSstDto>()
   function dismiss() {
     pressed.current = undefined
     setFocus(undefined)
@@ -84,7 +84,7 @@ export const WalChart = memo(function WalChart({
           } else if (e.key === 'Enter' || e.key === ' ') {
             e.preventDefault()
             dismiss()
-            onSelect(cursor.file.id)
+            onSelect(cursor.file)
           }
         }}
         onPointerMove={(e) => {
@@ -92,19 +92,19 @@ export const WalChart = memo(function WalChart({
         }}
         onPointerDown={(e) => {
           if (!e.isPrimary || e.button !== 0) return
-          pressed.current = atPointer(e)
-          setFocus(pressed.current)
-          e.currentTarget.setPointerCapture(e.pointerId)
+          const id = atPointer(e)
+          pressed.current = bars.find((bar) => bar.file.id === id)?.file
+          setFocus(id)
         }}
-        onPointerUp={(e) => {
-          if (!e.currentTarget.hasPointerCapture(e.pointerId)) return
-          const id = pressed.current
+        onClick={() => {
+          // Opening on pointerup lets the following touch click land on a
+          // link inside the newly opened drawer at the same coordinates.
+          const file = pressed.current
           dismiss()
-          if (id !== undefined) onSelect(id)
+          if (file) onSelect(file)
         }}
         onPointerCancel={dismiss}
-        onLostPointerCapture={dismiss}
-        onPointerLeave={dismiss}
+        onPointerLeave={() => setFocus(undefined)}
       >
         {cursor ? (
           <svg className="size-full cursor-crosshair overflow-visible fill-ink-4 text-[11px]" aria-hidden="true">

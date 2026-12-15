@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react'
+import { useLayoutEffect, useRef, type ReactNode } from 'react'
 import { useEscape } from '../lib/escape'
 
 export function Row({ label, children }: { label: string; children: ReactNode }) {
@@ -30,16 +30,25 @@ export function Drawer({
   children: ReactNode
 }) {
   useEscape(true, onClose)
+  const close = useRef<HTMLButtonElement>(null)
+  useLayoutEffect(() => {
+    const trigger = document.activeElement
+    close.current?.focus({ preventScroll: true })
+    return () => {
+      if (trigger instanceof HTMLElement && trigger.isConnected) trigger.focus({ preventScroll: true })
+    }
+  }, [])
   return (
-    <aside className="fixed inset-y-0 right-0 z-30 w-full max-w-[26rem] overflow-y-auto border-l border-ink-7 bg-surface-1 p-5 shadow-lg xl:top-14 xl:z-10">
+    <aside role="dialog" aria-label={`${title} ${id}`} className="fixed inset-y-0 right-0 z-30 w-full max-w-[26rem] overflow-y-auto border-l border-ink-7 bg-surface-1 p-5 shadow-lg xl:top-14 xl:z-10">
       <div className="flex items-start justify-between gap-2">
         <div>
           <h3 className="font-serif text-lg text-ink-1">{title}</h3>
           <div className="font-mono text-xs break-all text-ink-4">{id}</div>
         </div>
         <button
+          ref={close}
           onClick={onClose}
-          className="rounded-md px-2 py-1 text-ink-4 hover:bg-surface-2 hover:text-ink-1"
+          className="cursor-pointer rounded-md px-2 py-1 text-ink-4 hover:bg-surface-2 hover:text-ink-1"
           aria-label="Close"
         >
           ✕
