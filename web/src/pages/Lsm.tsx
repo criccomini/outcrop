@@ -137,7 +137,17 @@ export default function Lsm() {
               )}
 
               {hasSegments && (
-                <div className="flex flex-wrap gap-1">
+                <div
+                  role="group"
+                  aria-labelledby="lsm-segment-label"
+                  className="flex flex-wrap items-center gap-1"
+                >
+                  <span
+                    id="lsm-segment-label"
+                    className="w-full text-sm font-medium text-ink-3 sm:mr-2 sm:w-auto"
+                  >
+                    Segment (key prefix)
+                  </span>
                   {showRoot && (
                     <SegmentTab
                       label="root"
@@ -217,6 +227,7 @@ function SegmentTab({
   return (
     <button
       onClick={onClick}
+      aria-pressed={active}
       title={title}
       className={`rounded-md px-3 py-1 font-mono text-xs transition-colors ${
         active
