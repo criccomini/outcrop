@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { compactionTimeline, destination, inputs, jobHistory, workerGroup, workerRuns } from '../src/lib/compactionTimeline.ts'
+import { barSteps, compactionTimeline, destination, elapsed, inputs, jobHistory, latestObservedMs, workerGroup, workerRuns } from '../src/lib/compactionTimeline.ts'
 
 const job = (id, status, segment = 't00/') => ({
   id, status, active: !['failed', 'completed'].includes(status),
@@ -11,7 +11,7 @@ const v = (id, at, ...compactions) => ({
 })
 const chart = (...versions) => {
   const rows = jobHistory(versions.reverse())
-  return { ...compactionTimeline(rows, 30, 15_000), runs: workerRuns(rows, 15_000) }
+  return { ...compactionTimeline(rows, 30, 15_000), runs: workerRuns(rows) }
 }
 
 test('one job, one bar, first observed transition times, no duration from repeated completions', () => {
@@ -41,8 +41,9 @@ test('a same-millisecond handoff keeps both phases and the total wait for each a
   const [bar] = lanes[0].bars
   assert.deepEqual(bar.intervals.map(i => [i.phase, i.version, i.start, i.end]), [
     ['submitted', 1, 10, 10], ['scheduled', 2, 10, 50], ['running', 4, 50, 60],
-    ['scheduled', 5, 60, 63], ['running', 6, 63, 15_000],
+    ['scheduled', 5, 60, 63], ['running', 6, 63, 63],
   ])
+  assert.equal(bar.intervals.at(-1).live, true)
   assert.deepEqual(runs.map(r => r.queued), [40, 3])
 })
 
@@ -51,19 +52,20 @@ test('a gap drops the earlier wait and a clipped window preserves the observed q
     v(5, 12_000, job('a', 'running')), v(4, 4000, job('a', 'scheduled')),
     v(2, 3000, job('a', 'submitted')), v(1, 1000, job('a', 'submitted')),
   ])
-  assert.equal(workerRuns(rows, 19_000)[0].queued, 8000)
+  assert.equal(workerRuns(rows)[0].queued, 8000)
 })
 
-test('live jobs reach now, disappeared workers stop at last observation with no inferred completion', () => {
+test('live jobs stop at their last observation without extrapolating to now', () => {
   const { runs, lanes, end } = chart(
     v(2, 100, job('a', 'running'), job('b', 'running')),
     v(3, 250, job('a', 'running'), job('b', 'compacted')),
     v(4, 600, job('c', 'running', 't01/'), job('d', 'scheduled')),
   )
   assert.equal(end, 15_000)
-  assert.deepEqual(runs.map(r => [r.row.job.id, r.end, r.live]), [['a', 250, false], ['b', 250, false], ['c', 15_000, true]])
+  assert.deepEqual(runs.map(r => [r.row.job.id, r.end, r.live]), [['a', 250, false], ['b', 250, false], ['c', 600, true]])
   assert.equal(lanes[0].bars[1].row.job.status, 'compacted')
-  assert.equal(lanes[0].bars[2].end, 15_000)
+  assert.equal(lanes[0].bars[2].end, 600)
+  assert.equal(lanes[0].bars[2].intervals[0].live, true)
   assert.equal(lanes[0].tracks, 2)
   assert.equal(lanes[0].bars[2].track, 0)
   assert.equal(lanes[1].tracks, 1)
@@ -118,7 +120,7 @@ test('the idle window advances between polls without lengthening completed jobs'
   assert.equal(idle.end, 15_500)
   assert.equal(idle.hasHistory, true)
   assert.deepEqual(idle.lanes, [])
-  assert.equal(workerGroup(workerRuns(rows, 15_500), 'a').selected.start, 2000)
+  assert.equal(workerGroup(workerRuns(rows), 'a').selected.start, 2000)
   assert.equal(compactionTimeline(rows, 30, 15_500).lanes.length, 1)
 })
 
@@ -131,7 +133,7 @@ test('finishing a job and filtering out the active segment do not rewind the clo
   assert.equal(compactionTimeline(active, 30, 5000).end, 5000)
   assert.equal(compactionTimeline(idleSegment, 30, 6000).end, 6000)
   assert.equal(compactionTimeline(rows, 30, 6000).end, 6000)
-  assert.equal(workerRuns(idleSegment, 6000)[0].end, 3500)
+  assert.equal(workerRuns(idleSegment)[0].end, 3500)
 })
 
 test('mixed sources, drains and root or binary segments keep their identity', () => {
@@ -142,21 +144,23 @@ test('mixed sources, drains and root or binary segments keep their identity', ()
   assert.deepEqual(lanes.map(l => l.label), ['0xff', 'Root'])
 })
 
-test('a live run can cross the full window, then stops when the outputs arrive', () => {
+test('a live run grows monotonically across heartbeats and never snaps back between polls', () => {
   const start = v(10, 0, job('a', 'scheduled'))
   const running = v(11, 1_234, job('a', 'running'))
-  const writing = v(12, 70_104, job('a', 'compacted'))
-  const rows = jobHistory([running, start])
+  const heartbeat = v(12, 65_000, job('a', 'running'))
+  const writing = v(13, 70_104, job('a', 'compacted'))
+  const rows = jobHistory([heartbeat, running, start])
   const live = compactionTimeline(rows, 10, 70_001)
   assert.equal(live.end, 70_001)
-  const [run] = workerRuns(rows, 70_001)
-  assert.equal(run.end, 70_001)
+  const [run] = workerRuns(rows)
+  assert.equal(run.end, 65_000)
   assert.equal(run.start, 1_234)
-  const updated = jobHistory([writing, running, start])
+  assert.equal(run.live, true)
+  const updated = jobHistory([writing, heartbeat, running, start])
   const waiting = compactionTimeline(updated, 10, 70_456)
-  assert.equal(workerRuns(updated, 70_456)[0].end, 70_104)
+  assert.equal(workerRuns(updated)[0].end, 70_104)
   assert.equal(waiting.lanes[0].bars[0].intervals.at(-1).phase, 'commit')
-  assert.equal(waiting.lanes[0].bars[0].end, 70_456)
+  assert.equal(waiting.lanes[0].bars[0].end, 70_104)
 })
 
 test('a point-in-time snapshot can provide job details without any timing metadata', () => {
@@ -167,7 +171,7 @@ test('a point-in-time snapshot can provide job details without any timing metada
   assert.equal(row.version, 4)
   const timeline = compactionTimeline([row], 30, 100)
   assert.equal(timeline.hasHistory, false)
-  assert.deepEqual(workerRuns([row], 100), [])
+  assert.deepEqual(workerRuns([row]), [])
 })
 
 const claimed = (id, worker_id, segment, status = 'running') => ({
@@ -190,8 +194,10 @@ test('worker lanes keep waits and commits, stack simultaneous jobs and retain un
   assert.deepEqual(shared.bars.map(b => b.row.segment), ['t00/', 't01/'])
   assert.deepEqual(shared.bars[0].intervals.map(i => i.phase), ['scheduled', 'running', 'commit'])
   assert.equal(shared.bars[0].start, 100)
-  assert.equal(shared.bars[0].end, 500)
-  assert.deepEqual(Object.fromEntries(workerRuns(rows, 500).map(r => [r.row.job.id, r.end])), { a: 300, b: 500, c: 500 })
+  assert.equal(shared.bars[0].end, 300)
+  assert.deepEqual(Object.fromEntries(workerRuns(rows).map(r => [r.row.job.id, [r.end, r.live]])), {
+    a: [300, false], b: [300, true], c: [300, true],
+  })
 })
 
 test('worker view attributes retries to the worker of each attempt and keeps the drawer on the requested run', () => {
@@ -203,17 +209,63 @@ test('worker view attributes retries to the worker of each attempt and keeps the
   const { lanes } = compactionTimeline(rows, 10, 100, 'worker')
   assert.deepEqual(lanes.map(l => [l.label, l.bars[0].start, l.bars[0].end]), [['one', 10, 30], ['two', 30, 50]])
   assert.equal(compactionTimeline(rows, 10, 100).lanes[0].bars.length, 1)
-  const runs = workerRuns(rows, 100)
+  const runs = workerRuns(rows)
   assert.equal(workerGroup(runs, 'a', 2).selected.workerId, 'one')
   assert.equal(workerGroup(runs, 'a').selected.workerId, 'two')
   assert.equal(workerGroup(runs, 'a', 2).group.length, 1)
   assert.deepEqual(runs.map(r => r.queued), [10, 10])
+  // Tooltips only show steps belonging to that attempt (no cross-bar leakage).
+  assert.deepEqual(barSteps(lanes[0].bars[0]).map(s => [s.step.version, s.step.status, s.hasNext]), [
+    [1, 'submitted', true], [2, 'running', true],
+  ])
+  assert.deepEqual(barSteps(lanes[1].bars[0]).map(s => [s.step.version, s.step.status, s.hasNext]), [
+    [3, 'scheduled', true], [4, 'running', true], [5, 'completed', false],
+  ])
 })
 
 test('a running worker change splits the assignment even without an intervening status', () => {
   const rows = jobHistory([v(2, 20, claimed('a', 'two')), v(1, 10, claimed('a', 'one'))])
   const { lanes } = compactionTimeline(rows, 10, 100, 'worker')
-  assert.deepEqual(lanes.map(l => [l.label, l.bars[0].start, l.bars[0].end]), [['one', 10, 20], ['two', 20, 100]])
+  assert.deepEqual(lanes.map(l => [l.label, l.bars[0].start, l.bars[0].end]), [['one', 10, 20], ['two', 20, 20]])
+})
+
+test('rescheduling after compacted starts a new worker attempt and clock regressions keep bar steps isolated', () => {
+  const retryRows = jobHistory([
+    v(5, 500, job('a', 'completed')),
+    v(4, 400, claimed('a', 'two')),
+    v(3, 300, job('a', 'scheduled')),
+    v(2, 200, claimed('a', 'one', 't00/', 'compacted')),
+    v(1, 100, claimed('a', 'one')),
+  ])
+  const retry = compactionTimeline(retryRows, 30, 1000, 'worker')
+  assert.deepEqual(retry.lanes.map(l => [l.label, l.bars[0].start, l.bars[0].end, l.bars[0].intervals.map(i => i.phase)]), [
+    ['one', 100, 300, ['running', 'commit']],
+    ['two', 300, 500, ['scheduled', 'running']],
+  ])
+
+  const regressed = jobHistory([
+    v(3, 250, job('a', 'completed')),
+    v(2, 150, job('a', 'running')),
+    v(1, 200, job('a', 'running')),
+  ])
+  const { lanes } = compactionTimeline(regressed, 30, 1000)
+  assert.equal(lanes[0].bars.length, 2)
+  assert.deepEqual(barSteps(lanes[0].bars[0]).map(s => [s.step.version, s.step.status, s.hasNext]), [
+    [2, 'running', true], [3, 'completed', false],
+  ])
+  assert.deepEqual(barSteps(lanes[0].bars[1]).map(s => [s.step.version, s.step.status, s.hasNext]), [
+    [1, 'running', false],
+  ])
+})
+
+test('elapsed rounds across minute boundaries and latestObservedMs ignores undated versions', () => {
+  assert.equal(elapsed(999), '999 ms')
+  assert.equal(elapsed(59_994), '59.99 s')
+  assert.equal(elapsed(59_995), '1m 0s')
+  assert.equal(elapsed(59_999), '1m 0s')
+  assert.equal(elapsed(60_000), '1m 0s')
+  assert.equal(latestObservedMs([v(3, null), v(2, 500), v(1, 900)]), 900)
+  assert.equal(latestObservedMs([v(1, null)]), undefined)
 })
 
 test('short worker labels stack near the edge without extending the times of the jobs', () => {

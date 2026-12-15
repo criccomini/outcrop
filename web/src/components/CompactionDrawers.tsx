@@ -74,7 +74,9 @@ function ConcurrentExecution({ runs, jobId, runVersion, onOpen }: {
       {group.map(run => {
         const { job, segment } = run.row
         const current = run === selected
-        const duration = run.end === run.start ? '<1 ms' : elapsed(run.end - run.start)
+        const duration = run.live
+          ? (run.end > run.start ? `${elapsed(run.end - run.start)}+` : 'Active')
+          : (run.end === run.start ? '<1 ms' : elapsed(run.end - run.start))
         return (
           <button key={run.version + job.id} type="button" disabled={current} aria-current={current}
             title={`Job ${job.id} · ${preciseClock.format(run.start)}`}
@@ -87,7 +89,7 @@ function ConcurrentExecution({ runs, jobId, runVersion, onOpen }: {
                 {run.workerId ? workerLabel(run.workerId) : '—'}
               </span>}
             </span>
-            <span className="text-right text-ink-4">{run.queued === undefined ? '—' : elapsed(run.queued)}</span>
+            <span className="text-right text-ink-4">{run.queued === undefined ? '—' : run.queued === 0 ? '<1 ms' : elapsed(run.queued)}</span>
             <span className="relative flex h-full items-center border-x border-ink-7">
               <i className="absolute inset-y-0 left-1/2 border-l border-ink-7" />
               <span className={`absolute h-2.5 min-w-[2px] rounded-xs ${current ? 'bg-accent' : 'bg-ink-5'}`}
@@ -101,8 +103,8 @@ function ConcurrentExecution({ runs, jobId, runVersion, onOpen }: {
   )
 }
 
-export function JobDrawer({ row, history, now, runVersion, onOpen, onClose }: {
-  row: JobHistory; history: JobHistory[]; now: number; runVersion?: number
+export function JobDrawer({ row, history, runVersion, onOpen, onClose }: {
+  row: JobHistory; history: JobHistory[]; runVersion?: number
   onOpen: (run: WorkerRun) => void; onClose: () => void
 }) {
   const dbPath = useDbPath()
@@ -124,7 +126,7 @@ export function JobDrawer({ row, history, now, runVersion, onOpen, onClose }: {
       <div className="mt-2 flex justify-between text-xs text-ink-4">
         <span>Estimated input</span><EstimatedInput row={row} />
       </div>
-      <ConcurrentExecution runs={workerRuns(history, now)} jobId={job.id} runVersion={runVersion} onOpen={onOpen} />
+      <ConcurrentExecution runs={workerRuns(history)} jobId={job.id} runVersion={runVersion} onOpen={onOpen} />
       <div className="mt-4 mb-1 flex items-baseline justify-between gap-2">
         <h4 className="text-sm font-semibold">Status history</h4>
         <Link className="text-xs text-ink-4 hover:text-accent-high" to={dbPath('/compactions/' + version)}>Last seen in <span className="font-mono">v{version}</span></Link>
@@ -205,6 +207,9 @@ export function VersionsDrawer({ versions, onClose }: { versions: VersionedCompa
   const dbPath = useDbPath()
   const [from, setFrom] = useState(1)
   const [to, setTo] = useState(0)
+  const maxIndex = Math.max(0, versions.length - 1)
+  const safeFrom = Math.max(1, Math.min(from, maxIndex))
+  const safeTo = Math.max(0, Math.min(to, safeFrom - 1))
   return (
     <Drawer title="Compaction versions" id={`v${versions[0].id}`} onClose={onClose} heading={
       <h3 className={heading}>Compaction versions</h3>
@@ -217,20 +222,20 @@ export function VersionsDrawer({ versions, onClose }: { versions: VersionedCompa
               <div key={side} className="flex min-w-0 flex-1 items-center gap-2">
                 {side === 'to' && <span>→</span>}
                 <select aria-label={side === 'from' ? 'Starting version' : 'Ending version'} className={`${action} min-w-0 flex-1 cursor-pointer font-mono`}
-                  value={side === 'from' ? from : to}
+                  value={side === 'from' ? safeFrom : safeTo}
                   onChange={e => {
                     const index = Number(e.target.value)
-                    if (side === 'from') { setFrom(index); setTo(Math.min(index - 1, to)) }
-                    else { setTo(index); setFrom(Math.max(index + 1, from)) }
+                    if (side === 'from') { setFrom(index); setTo(Math.min(index - 1, safeTo)) }
+                    else { setTo(index); setFrom(Math.max(index + 1, safeFrom)) }
                   }}>
                   {versions.map((v, i) => <option key={v.id} value={i} disabled={i === (side === 'from' ? 0 : versions.length - 1)}>v{v.id}</option>)}
                 </select>
               </div>
             ))}
           </div>
-          <StatusChanges from={versions[from]} to={versions[to]} />
+          <StatusChanges from={versions[safeFrom]} to={versions[safeTo]} />
           <Link className="mt-2 inline-block text-xs font-semibold text-accent-high hover:underline"
-            to={dbPath(`/compactions/diff?a=${versions[from].id}&b=${versions[to].id}`)}>Full diff →</Link>
+            to={dbPath(`/compactions/diff?a=${versions[safeFrom].id}&b=${versions[safeTo].id}`)}>Full diff →</Link>
         </div>
       )}
       <h4 className={section}>Recent versions</h4>

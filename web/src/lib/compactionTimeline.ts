@@ -42,6 +42,15 @@ export function workerLabel(id: string) {
   return id.length > 10 ? '…' + id.slice(-8) : id
 }
 
+export function latestObservedMs(versions: VersionedCompactionsDto[]): number | undefined {
+  let max: number | undefined
+  for (const v of versions) {
+    const ms = Date.parse(v.last_modified ?? '')
+    if (Number.isFinite(ms) && (max === undefined || ms > max)) max = ms
+  }
+  return max
+}
+
 // The API lists snapshots newest first. Only the latest snapshot can tell us
 // a job is still active. Older jobs can disappear before we observe a commit.
 export function jobHistory(versions: VersionedCompactionsDto[]): JobHistory[] {
@@ -125,19 +134,22 @@ function phaseOf(status: string): Phase | undefined {
 }
 
 // Preserve each attempt, including a worker releasing a claim back to the
-// scheduler. Never bridge a gap in retained versions or fill it with ULID time.
-function jobBars(row: JobHistory, now: number, groupBy: GroupBy = 'segment') {
+// scheduler. Never bridge a gap in retained versions or extrapolate past the
+// last observed snapshot.
+function jobBars(row: JobHistory, groupBy: GroupBy = 'segment') {
   const bars: JobBar[] = []
   let bar: JobBar | undefined
   for (const step of row.steps) {
     const phase = phaseOf(step.status)
     if (step.at === undefined || step.end === undefined || !phase) continue
     const live = row.live && step === row.steps.at(-1)
-    const end = live ? Math.max(now, step.end) : step.end
-    // A claim identifies the worker for the preceding wait. A release or
-    // handoff starts a new attempt, even if the job ID is unchanged.
+    const end = step.end
+    // A claim identifies the worker for the preceding wait. Returning to a
+    // waiting phase after execution/commit, or handing off to another worker,
+    // starts a new attempt even if the job ID is unchanged.
     const waiting = phase === 'submitted' || phase === 'scheduled'
-    const newClaim = (waiting && bar?.intervals.at(-1)?.phase === 'running')
+    const prev = bar?.intervals.at(-1)?.phase
+    const newClaim = (waiting && !!prev && prev !== 'submitted' && prev !== 'scheduled')
       || (bar?.workerId && step.workerId && step.workerId !== bar.workerId)
     if (!bar || step.gap || (groupBy === 'worker' && newClaim)) {
       bar = { row, start: step.at, end, intervals: [] }
@@ -150,8 +162,35 @@ function jobBars(row: JobHistory, now: number, groupBy: GroupBy = 'segment') {
   return bars
 }
 
+export interface BarStep {
+  step: JobStep
+  interval?: Interval
+  hasNext: boolean
+}
+
+// Match steps to a bar by version ownership rather than timestamp range so
+// split attempts, same-millisecond handoffs and clock regressions never leak
+// steps across bars.
+export function barSteps(bar: JobBar): BarStep[] {
+  const byVersion = new Map(bar.intervals.map(i => [i.version, i]))
+  const { steps } = bar.row
+  const firstIndex = steps.findIndex(s => s.version === bar.intervals[0].version)
+  const lastIndex = steps.findIndex(s => s.version === bar.intervals.at(-1)!.version)
+  if (firstIndex < 0 || lastIndex < 0) return []
+  const owned = steps.slice(firstIndex, lastIndex + 1).filter(s => byVersion.has(s.version))
+  const after = steps[lastIndex + 1]
+  const endedAtNext = !!after && !after.gap && after.at !== undefined
+  const terminal = endedAtNext && !phaseOf(after.status) ? after : undefined
+  const all = terminal ? [...owned, terminal] : owned
+  return all.map((step, index) => ({
+    step,
+    interval: byVersion.get(step.version),
+    hasNext: index < all.length - 1 ? !all[index + 1].gap : !terminal && endedAtNext,
+  }))
+}
+
 export function compactionTimeline(rows: JobHistory[], seconds: number, now: number, groupBy: GroupBy = 'segment', labelMs = 0) {
-  const bars = rows.flatMap(row => jobBars(row, now, groupBy)).sort((a, b) => a.start - b.start)
+  const bars = rows.flatMap(row => jobBars(row, groupBy)).sort((a, b) => a.start - b.start)
   // Keep the window moving between polls, even when every job has finished.
   // A fresh snapshot may be slightly newer than the last client clock tick.
   const end = bars.reduce((max, bar) => Math.max(max, bar.end), now)
@@ -186,9 +225,9 @@ export function compactionTimeline(rows: JobHistory[], seconds: number, now: num
 
 // The drawer can open from any job in the retained history, including jobs
 // outside the visible time window or hidden by the segment filter.
-export function workerRuns(rows: JobHistory[], now: number) {
+export function workerRuns(rows: JobHistory[]) {
   const runs: WorkerRun[] = []
-  for (const bar of rows.flatMap(row => jobBars(row, now))) {
+  for (const bar of rows.flatMap(row => jobBars(row))) {
     // Both waiting phases count toward the queue time for this attempt.
     let queued: number | undefined
     for (const part of bar.intervals) {
@@ -219,6 +258,7 @@ export function workerGroup(runs: WorkerRun[], jobId: string, version?: number) 
 
 export function elapsed(ms: number) {
   if (ms < 1000) return `${ms} ms`
-  if (ms < 60_000) return `${(ms / 1000).toFixed(2)} s`
-  return `${Math.floor(ms / 60_000)}m ${Math.floor(ms / 1000) % 60}s`
+  if (ms < 59_995) return `${(ms / 1000).toFixed(2)} s`
+  const s = Math.round(ms / 1000)
+  return `${Math.floor(s / 60)}m ${s % 60}s`
 }
