@@ -4,7 +4,6 @@ import { formatBytes } from '../lib/format'
 import { layoutLevels, type RangeBar, type SstLayout } from '../lib/lsm'
 import { keyText, sstTitle } from '../lib/range'
 import { BucketSlice, CoverageStrip } from './LsmHistogram'
-import { Panel } from './Panel'
 import { SegmentedControl } from './SegmentedControl'
 import { SstTooltip, type SstAnchor } from './SstTooltip'
 import './LsmTreeViz.css'
@@ -61,31 +60,29 @@ export function LsmTreeViz({
   }
 
   return (
-    <div className="lsm-charts isolate">
-      <Panel>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h3 className="text-lg sm:text-xl">SST layout</h3>
-          <SegmentedControl
-            label="SST view"
-            options={views}
-            value={view}
-            onChange={(value) => {
-              onDismiss()
-              onViewChange(value)
-            }}
-          />
-        </div>
-        {levels.some((level) => level.sst_count > 0) && (
-          <p className="mt-1 text-xs text-ink-4">{hints[view]}</p>
+    <div className="lsm-charts isolate border-t border-ink-7/80 py-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-lg sm:text-xl">SST layout</h3>
+        <SegmentedControl
+          label="SST view"
+          options={views}
+          value={view}
+          onChange={(value) => {
+            onDismiss()
+            onViewChange(value)
+          }}
+        />
+      </div>
+      {levels.some((level) => level.sst_count > 0) && (
+        <p className="mt-1 text-xs text-ink-4">{hints[view]}</p>
+      )}
+      <div key={view} className="-mx-1 mt-4 max-h-[max(22rem,58dvh)] scroll-pt-8 overflow-y-auto px-1">
+        {view === 'Keyspace' ? (
+          <KeyRangeView {...chart} summary={summary} selected={selected} />
+        ) : (
+          <SizeView {...chart} />
         )}
-        <div key={view} className="-mx-1 mt-4 max-h-[max(22rem,58dvh)] scroll-pt-8 overflow-y-auto px-1">
-          {view === 'Keyspace' ? (
-            <KeyRangeView {...chart} summary={summary} selected={selected} />
-          ) : (
-            <SizeView {...chart} />
-          )}
-        </div>
-      </Panel>
+      </div>
       {anchor && preview && !selected && (
         <SstTooltip anchor={anchor} file={preview} onDismiss={onDismiss} />
       )}

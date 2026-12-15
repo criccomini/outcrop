@@ -7,21 +7,6 @@ export function keyText(k: KeyDto | undefined): string {
   return k.hex.length > 0 ? `0x${k.hex}` : '(empty)'
 }
 
-/** Compare printable keys by code point and hex keys by whole byte. */
-export function sharedKeyPrefix(first: KeyDto, last: KeyDto): string {
-  if (!first.hex || !last.hex || first.hex === last.hex) return ''
-  if ((first.utf8 === undefined) !== (last.utf8 === undefined)) return ''
-  const a = keyText(first)
-  const b = keyText(last)
-  let length = 0
-  for (const char of a) {
-    if (!b.startsWith(char, length)) break
-    length += char.length
-  }
-  if (first.utf8 === undefined) length -= length % 2
-  return a.slice(0, length)
-}
-
 /** Intersect the inclusive physical key span with the view, as in src/summary.rs. */
 export function effectiveBounds(sst: SstViewDto) {
   const { first_key: first, last_key: last, visible_range: range } = sst
