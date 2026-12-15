@@ -217,9 +217,9 @@ export interface components {
              */
             missing_at: string;
             /**
-             * @description Whether the latest cached manifest still referenced it when it
-             *     vanished (true = anomaly); absent when no manifest was available
-             *     to judge against.
+             * @description Whether a fresh manifest read after the listing still referenced
+             *     the missing object. True indicates an anomaly. Omitted if the
+             *     latest manifest could not be read.
              */
             referenced?: boolean;
             /** Format: int64 */

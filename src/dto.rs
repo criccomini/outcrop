@@ -582,9 +582,9 @@ pub struct GcEventDto {
     pub last_seen_at: DateTime<Utc>,
     /// First listing refresh that no longer saw it.
     pub missing_at: DateTime<Utc>,
-    /// Whether the latest cached manifest still referenced it when it
-    /// vanished (true = anomaly); absent when no manifest was available
-    /// to judge against.
+    /// Whether a fresh manifest read after the listing still referenced
+    /// the missing object. True indicates an anomaly. Omitted if the
+    /// latest manifest could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schema(nullable = false)]
     pub referenced: Option<bool>,

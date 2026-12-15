@@ -90,7 +90,7 @@ pub async fn gc_events(DbState(state): DbState) -> Result<Json<GcEventsDto>, Api
     (status = 404, description = "Unknown database or missing resource", body = crate::dto::ErrorDto),
 ))]
 pub async fn garbage(DbState(state): DbState) -> Result<Json<GarbageDto>, ApiError> {
-    let m = state.require_manifest(None).await?;
+    let (m, manifest_listing) = state.manifest_snapshot().await?;
 
     let now = chrono::Utc::now();
     let mut live_checkpoint_count = 0;
@@ -117,6 +117,14 @@ pub async fn garbage(DbState(state): DbState) -> Result<Json<GarbageDto>, ApiErr
     let mut pinned = Vec::with_capacity(pinned_ids.len());
     let mut dangling_checkpoint_count = 0;
     for id in pinned_ids {
+        // An immutable manifest can outlive the object in the LRU.
+        if manifest_listing
+            .binary_search_by_key(&id, |e| e.id)
+            .is_err()
+        {
+            dangling_checkpoint_count += 1;
+            continue;
+        }
         match state.manifest_by_id(id).await? {
             Some(pm) => pinned.push(manifest_refs(&pm)),
             None => dangling_checkpoint_count += 1,
@@ -124,9 +132,8 @@ pub async fn garbage(DbState(state): DbState) -> Result<Json<GarbageDto>, ApiErr
     }
 
     let gc_cutoff = gc_cutoff(&state, &m).await?;
-    let compacted_listing = state.compacted_entries().await?;
+    let compacted_listing = state.compacted_entries_for(Some(&m)).await?;
     let wal_listing = state.wal_entries().await?;
-    let manifest_listing = state.manifest_entries().await?;
 
     Ok(Json(compute_garbage(&GarbageInputs {
         latest: manifest_refs(&m),
@@ -140,4 +147,49 @@ pub async fn garbage(DbState(state): DbState) -> Result<Json<GarbageDto>, ApiErr
         manifest_listing: &manifest_listing,
         gc_cutoff,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use slatedb::object_store::{memory::InMemory, path::Path, ObjectStoreExt};
+    use std::{sync::Arc, time::Duration};
+
+    #[tokio::test]
+    async fn a_cached_but_deleted_checkpoint_target_is_dangling() {
+        let store = Arc::new(InMemory::new());
+        let db = slatedb::Db::open("db", store.clone()).await.unwrap();
+        db.close().await.unwrap();
+        let state = Arc::new(AppState::new(
+            "db".into(),
+            "memory".into(),
+            store.clone(),
+            Duration::ZERO,
+        ));
+        let cp = state
+            .admin
+            .create_detached_checkpoint(&Default::default())
+            .await
+            .unwrap();
+        state
+            .admin
+            .create_detached_checkpoint(&Default::default())
+            .await
+            .unwrap();
+        let before = garbage(DbState(state.clone())).await.unwrap().0;
+        assert_eq!(before.dangling_checkpoint_count, 0);
+        store
+            .delete(&Path::from(format!(
+                "db/manifest/{:020}.manifest",
+                cp.manifest_id
+            )))
+            .await
+            .unwrap();
+        let after = garbage(DbState(state)).await.unwrap().0;
+        assert_eq!(after.dangling_checkpoint_count, 1);
+        assert!(after
+            .pinners
+            .iter()
+            .any(|p| p.manifest_id == cp.manifest_id && !p.manifest_available));
+    }
 }

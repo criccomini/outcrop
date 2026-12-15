@@ -1,12 +1,11 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{HashSet, VecDeque};
 use std::fmt::Display;
-use std::hash::Hash;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use futures::TryStreamExt;
+use futures::{stream, StreamExt, TryStreamExt};
 use slatedb::admin::{Admin, AdminBuilder};
 use slatedb::manifest::VersionedManifest;
 use slatedb::object_store::path::Path;
@@ -22,7 +21,23 @@ use crate::dto::{
 use crate::error::ApiError;
 
 type CompactedEntry = ObjectEntry<Ulid>;
-type Snapshot<Id> = Option<(DateTime<Utc>, HashMap<Id, (u64, DateTime<Utc>)>)>;
+
+/// Keep the sorted listing itself for the next diff. Readers and the
+/// observer share the same entries even for a large compacted directory.
+#[derive(Clone, Default)]
+struct Snapshot<Id> {
+    observed_at: DateTime<Utc>,
+    entries: Arc<Vec<ObjectEntry<Id>>>,
+}
+
+impl<Id> Snapshot<Id> {
+    fn new(entries: Vec<ObjectEntry<Id>>) -> Self {
+        Self {
+            observed_at: Utc::now(),
+            entries: Arc::new(entries),
+        }
+    }
+}
 
 const GC_EVENT_CAP: usize = 500;
 pub const MANIFEST_LIST_LIMIT: usize = 500;
@@ -32,13 +47,18 @@ const FULL_SWEEP_FLOOR: Duration = Duration::from_secs(60);
 /// A sweep that took T schedules the next no sooner than FACTOR × T, so
 /// sweep overhead stays a small fraction of wall time on huge DBs.
 const FULL_SWEEP_FACTOR: u32 = 20;
+/// SlateDB assigns IDs before upload. Revisit up to one minute of IDs,
+/// including ties in the same millisecond. Bound the overlap so a burst
+/// followed by an idle period doesn't force repeated large scans.
+const COMPACTED_OVERLAP_MS: u64 = 60_000;
+const COMPACTED_OVERLAP_KEYS: usize = 1_000;
+const MAX_GAP_PROBES: usize = 16;
 
 /// Incrementally maintained listing of `compacted/` — the one directory
 /// that grows with DB size, so full LISTs of it must not happen per poll.
-/// Refreshes after the first are a single offset LIST from the last-seen
-/// ULID (new SSTs sort after existing ones); deletions are reconciled by
-/// background full sweeps on the adaptive schedule above, during which
-/// requests keep serving the current snapshot.
+/// Refreshes overlap the previous offset LIST to catch out-of-order uploads.
+/// Background full sweeps reconcile deletions on the adaptive schedule
+/// above while requests keep serving the current snapshot.
 struct CompactedCache {
     ttl: Duration,
     full_floor: Duration,
@@ -48,7 +68,11 @@ struct CompactedCache {
 
 #[derive(Default)]
 struct CompactedInner {
-    entries: Arc<Vec<CompactedEntry>>,
+    snapshot: Snapshot<Ulid>,
+    checked_manifest: Option<u64>,
+    /// Already checked and absent. A new manifest can still reference
+    /// these same files, so don't repeatedly walk back to them.
+    unresolved: HashSet<Ulid>,
     fetched_at: Option<Instant>,
     full_at: Option<Instant>,
     full_dur: Duration,
@@ -75,22 +99,59 @@ impl CompactedCache {
     }
 }
 
-/// Union of a sweep's results with snapshot entries written at/after `t0`:
-/// a sweep that raced new writes must not make them vanish from the
-/// snapshot (and then read as deletions) just because its LIST pages
-/// predate them.
-fn graft_recent(
-    swept: Vec<CompactedEntry>,
-    snapshot: &[CompactedEntry],
-    t0: DateTime<Utc>,
-) -> Vec<CompactedEntry> {
-    let mut merged: BTreeMap<Ulid, CompactedEntry> = swept.into_iter().map(|e| (e.id, e)).collect();
-    for e in snapshot {
-        if e.last_modified >= t0 {
-            merged.entry(e.id).or_insert_with(|| e.clone());
+/// Sorted set difference in one pass, with no second index of the DB.
+fn difference<'a, Id: Ord>(
+    left: &'a [ObjectEntry<Id>],
+    mut right: &'a [ObjectEntry<Id>],
+) -> impl Iterator<Item = &'a ObjectEntry<Id>> {
+    left.iter().filter(move |entry| {
+        while right.first().is_some_and(|r| r.id < entry.id) {
+            right = &right[1..];
+        }
+        right.first().is_none_or(|r| r.id != entry.id)
+    })
+}
+
+impl Snapshot<Ulid> {
+    fn incremental_start(&self) -> Option<Ulid> {
+        let last = self.entries.last()?.id;
+        let start = Ulid::from_parts(last.timestamp_ms().saturating_sub(COMPACTED_OVERLAP_MS), 0);
+        Some(
+            match self.entries.iter().rev().nth(COMPACTED_OVERLAP_KEYS - 1) {
+                Some(bound) => start.max(bound.id),
+                None => start,
+            },
+        )
+    }
+
+    fn missing_local(&self, manifest: &VersionedManifest) -> HashSet<Ulid> {
+        let mut gaps: HashSet<_> = manifest
+            .all_sst_views()
+            .map(|view| view.sst.id.value())
+            .filter(|id| self.entries.binary_search_by_key(id, |e| e.id).is_err())
+            .collect();
+        // Clones do not store their inherited SSTs locally.
+        for id in manifest.external_dbs().iter().flat_map(|db| &db.sst_ids) {
+            gaps.remove(&id.value());
+        }
+        gaps
+    }
+
+    /// Keep only additions. Overlap listings may omit deleted files, but
+    /// only a full sweep can establish that a file has disappeared.
+    fn add(&mut self, mut new: Vec<CompactedEntry>) {
+        new.retain(|entry| {
+            self.entries
+                .binary_search_by_key(&entry.id, |e| e.id)
+                .is_err()
+        });
+        if let Some(first) = new.first() {
+            let entries = Arc::make_mut(&mut self.entries);
+            let start = entries.partition_point(|e| e.id < first.id);
+            entries.extend(new);
+            entries[start..].sort_unstable_by_key(|e| e.id);
         }
     }
-    merged.into_values().collect()
 }
 
 /// Observes object deletions by diffing consecutive listing refreshes.
@@ -101,9 +162,6 @@ fn graft_recent(
 /// running are never seen.
 pub struct GcObserver {
     started_at: DateTime<Utc>,
-    prev_compacted: Snapshot<Ulid>,
-    prev_wal: Snapshot<u64>,
-    prev_manifests: Snapshot<u64>,
     events: VecDeque<GcEventDto>,
 }
 
@@ -111,9 +169,6 @@ impl GcObserver {
     fn new() -> Self {
         Self {
             started_at: Utc::now(),
-            prev_compacted: None,
-            prev_wal: None,
-            prev_manifests: None,
             events: VecDeque::new(),
         }
     }
@@ -132,13 +187,13 @@ impl GcObserver {
     }
 }
 
-/// What the latest cached manifest keeps alive, for classifying whether a
+/// What the latest manifest keeps alive, for classifying whether a
 /// vanished object was still referenced (which would be an anomaly).
 struct LatestRefs {
     manifest_id: u64,
-    compacted: std::collections::HashSet<Ulid>,
+    compacted: HashSet<Ulid>,
     replay_after_wal_id: u64,
-    checkpoint_manifests: std::collections::HashSet<u64>,
+    checkpoint_manifests: HashSet<u64>,
 }
 
 pub struct AppState {
@@ -149,8 +204,8 @@ pub struct AppState {
     pub db_path: String,
     pub provider: String,
     latest_manifest: TtlCache<Option<Arc<VersionedManifest>>>,
-    manifest_listing: TtlCache<Vec<ObjectEntry<u64>>>,
-    wal_listing: TtlCache<Vec<ObjectEntry<u64>>>,
+    manifest_listing: TtlCache<Snapshot<u64>>,
+    wal_listing: TtlCache<Snapshot<u64>>,
     compactions_listing: TtlCache<Vec<ObjectEntry<u64>>>,
     compactions_by_id: LruMap<u64, VersionedCompactionsDto>,
     compacted: CompactedCache,
@@ -204,12 +259,15 @@ impl AppState {
         }
     }
 
-    /// Reference set from the latest *cached* manifest (no fetch); None
-    /// when nothing is cached or a refresh holds the lock.
-    fn peek_latest_refs(&self) -> Option<LatestRefs> {
-        let cached = self.latest_manifest.peek()?;
-        let m = cached.as_ref().as_ref()?;
-        let compacted = m.all_sst_views().map(|view| view.sst.id.value()).collect();
+    /// Only a read started after the listing can safely classify a deletion.
+    /// On read failure the event is still useful, but its status is unknown.
+    async fn fresh_refs(&self, kind: GcKind) -> Option<LatestRefs> {
+        let m = self.read_latest_manifest(true).await.ok()??;
+        let compacted = if kind == GcKind::Compacted {
+            m.all_sst_views().map(|view| view.sst.id.value()).collect()
+        } else {
+            HashSet::new()
+        };
         // Only unexpired checkpoints pin manifests: the GC removes expired
         // ones and then deletes their targets in the same sweep, so counting
         // them here would flag every such deletion as an anomaly.
@@ -227,68 +285,59 @@ impl AppState {
         })
     }
 
-    fn observe<Id: Copy + Eq + Hash + Display>(
+    async fn observe<Id: Copy + Ord + Display>(
         &self,
         kind: GcKind,
-        entries: &[ObjectEntry<Id>],
-        snapshot: fn(&mut GcObserver) -> &mut Snapshot<Id>,
+        before: &Snapshot<Id>,
+        after: &Snapshot<Id>,
         referenced: impl Fn(&LatestRefs, Id) -> bool,
     ) {
-        let now = Utc::now();
-        let current: HashMap<_, _> = entries
-            .iter()
-            .map(|e| (e.id, (e.size_bytes, e.last_modified)))
+        let deleted: Vec<_> = difference(&before.entries, &after.entries)
+            .take(GC_EVENT_CAP)
             .collect();
-        let mut obs = self.gc_observer.lock().unwrap();
-        if let Some((prev_at, prev)) = snapshot(&mut obs).take() {
-            // Building the reference set walks the entire tree. Only pay
-            // that cost when an object has actually disappeared.
-            let mut refs = None;
-            for (id, (size_bytes, written_at)) in prev {
-                if current.contains_key(&id) {
-                    continue;
-                }
-                let latest = refs.get_or_insert_with(|| self.peek_latest_refs());
-                obs.push(GcEventDto {
-                    kind,
-                    id: match kind {
-                        GcKind::Compacted => id.to_string(),
-                        GcKind::Wal | GcKind::Manifest => format!("#{id}"),
-                    },
-                    size_bytes,
-                    written_at,
-                    // An incremental addition may be newer than the last sweep.
-                    last_seen_at: prev_at.max(written_at),
-                    missing_at: now,
-                    referenced: latest.as_ref().map(|r| referenced(r, id)),
-                });
-            }
+        if deleted.is_empty() {
+            return;
         }
-        *snapshot(&mut obs) = Some((now, current));
-    }
-
-    /// Fold incrementally discovered SSTs into the observer's snapshot
-    /// without diffing, so ones deleted again before the next reconciling
-    /// sweep still surface as deletion events there.
-    fn note_compacted_additions(&self, new: &[CompactedEntry]) {
+        let refs = self.fresh_refs(kind).await;
         let mut obs = self.gc_observer.lock().unwrap();
-        if let Some((_, prev)) = obs.prev_compacted.as_mut() {
-            for e in new {
-                prev.insert(e.id, (e.size_bytes, e.last_modified));
-            }
+        for entry in deleted {
+            let id = entry.id;
+            obs.push(GcEventDto {
+                kind,
+                id: match kind {
+                    GcKind::Compacted => id.to_string(),
+                    GcKind::Wal | GcKind::Manifest => format!("#{id}"),
+                },
+                size_bytes: entry.size_bytes,
+                written_at: entry.last_modified,
+                // An incremental addition may be newer than the last sweep.
+                last_seen_at: before.observed_at.max(entry.last_modified),
+                missing_at: after.observed_at,
+                referenced: refs.as_ref().map(|r| referenced(r, id)),
+            });
         }
     }
 
     pub async fn latest_manifest(&self) -> Result<Option<Arc<VersionedManifest>>, ApiError> {
+        self.read_latest_manifest(false).await
+    }
+
+    async fn read_latest_manifest(
+        &self,
+        force: bool,
+    ) -> Result<Option<Arc<VersionedManifest>>, ApiError> {
         let latest = self
             .latest_manifest
-            .get_with(|| async {
-                let manifest = self.admin.read_manifest(None).await?.map(Arc::new);
-                if let Some(m) = &manifest {
-                    self.manifest_by_id.put(m.id(), m.clone());
-                }
-                Ok::<_, ApiError>(manifest)
-            })
+            .get_matching(
+                |_| !force,
+                |_| async {
+                    let manifest = self.admin.read_manifest(None).await?.map(Arc::new);
+                    if let Some(m) = &manifest {
+                        self.manifest_by_id.put(m.id(), m.clone());
+                    }
+                    Ok::<_, ApiError>(manifest)
+                },
+            )
             .await?;
         Ok(latest.as_ref().clone())
     }
@@ -391,89 +440,147 @@ impl AppState {
         &self,
         min_id: Option<u64>,
     ) -> Result<Arc<Vec<ObjectEntry<u64>>>, ApiError> {
-        self.manifest_listing
+        let listing = self
+            .manifest_listing
             .get_matching(
-                |entries| min_id.is_none_or(|id| entries.last().is_some_and(|e| e.id >= id)),
-                |_| async {
-                    let entries = self.list_entries("manifest", ".manifest", None).await?;
-                    self.observe(
-                        GcKind::Manifest,
-                        &entries,
-                        |obs| &mut obs.prev_manifests,
-                        |r, id| id == r.manifest_id || r.checkpoint_manifests.contains(&id),
-                    );
-                    Ok(entries)
+                |s| min_id.is_none_or(|id| s.entries.last().is_some_and(|e| e.id >= id)),
+                |prev| async move {
+                    let next =
+                        Snapshot::new(self.list_entries("manifest", ".manifest", None).await?);
+                    if let Some(prev) = prev {
+                        self.observe(GcKind::Manifest, &prev, &next, |r, id| {
+                            id == r.manifest_id || r.checkpoint_manifests.contains(&id)
+                        })
+                        .await;
+                    }
+                    Ok::<_, ApiError>(next)
                 },
             )
-            .await
+            .await?;
+        Ok(listing.entries.clone())
     }
 
     pub async fn wal_entries(&self) -> Result<Arc<Vec<ObjectEntry<u64>>>, ApiError> {
-        self.wal_listing
-            .get_with(|| async {
-                let entries = self.list_entries("wal", ".sst", None).await?;
-                self.observe(
-                    GcKind::Wal,
-                    &entries,
-                    |obs| &mut obs.prev_wal,
-                    |r, id| id > r.replay_after_wal_id,
-                );
-                Ok(entries)
-            })
-            .await
+        let listing = self
+            .wal_listing
+            .get_matching(
+                |_| true,
+                |prev| async move {
+                    let next = Snapshot::new(self.list_entries("wal", ".sst", None).await?);
+                    if let Some(prev) = prev {
+                        self.observe(GcKind::Wal, &prev, &next, |r, id| {
+                            id > r.replay_after_wal_id
+                        })
+                        .await;
+                    }
+                    Ok::<_, ApiError>(next)
+                },
+            )
+            .await?;
+        Ok(listing.entries.clone())
     }
 
-    fn replace_compacted(
-        &self,
-        inner: &mut CompactedInner,
-        entries: Vec<CompactedEntry>,
-        duration: Duration,
-    ) {
-        self.observe(
-            GcKind::Compacted,
-            &entries,
-            |obs| &mut obs.prev_compacted,
-            |r, id| r.compacted.contains(&id),
-        );
-        inner.entries = Arc::new(entries);
+    fn replace_compacted(inner: &mut CompactedInner, snapshot: Snapshot<Ulid>, duration: Duration) {
+        inner.snapshot = snapshot;
+        inner.checked_manifest = None;
+        inner.unresolved.clear();
         inner.full_dur = duration;
         inner.full_at = Some(Instant::now());
         inner.fetched_at = inner.full_at;
     }
 
-    /// Listing of compacted SSTs, ascending by ULID, served from the
-    /// incrementally maintained snapshot (see [`CompactedCache`]). Note the
-    /// staleness contract: additions appear within one TTL, deletions only
-    /// at the next reconciling sweep.
-    pub async fn compacted_entries(self: &Arc<Self>) -> Result<Arc<Vec<CompactedEntry>>, ApiError> {
-        let mut inner = self.compacted.inner.lock().await;
-        if inner
-            .fetched_at
-            .is_none_or(|at| at.elapsed() >= self.compacted.ttl)
-        {
-            if let Some(last) = inner.entries.last() {
-                let offset = self
-                    .root_path
-                    .clone()
-                    .join("compacted")
-                    .join(format!("{}.sst", last.id));
-                let new = self
-                    .list_entries("compacted", ".sst", Some(&offset))
-                    .await?;
-                if !new.is_empty() {
-                    self.note_compacted_additions(&new);
-                    let merged = Arc::make_mut(&mut inner.entries);
-                    merged.extend(new);
-                    merged.sort_unstable_by_key(|e| e.id);
-                    merged.dedup_by_key(|e| e.id);
+    /// Probe isolated older files directly so one missing SST can't force
+    /// an unbounded scan. For a large batch of late uploads, widen a single
+    /// LIST. Both parts are sorted and their ranges don't overlap.
+    async fn compacted_additions(
+        &self,
+        mut start: Ulid,
+        mut missing: Vec<Ulid>,
+    ) -> Result<Vec<CompactedEntry>, ApiError> {
+        missing.retain(|id| *id < start);
+        missing.sort_unstable();
+        let mut additions = Vec::new();
+        if missing.len() > MAX_GAP_PROBES {
+            start = missing[0];
+        } else {
+            let mut probes = stream::iter(missing)
+                .map(|id| async move { (id, self.compacted_metadata(id).await) })
+                .buffered(4);
+            while let Some((id, meta)) = probes.next().await {
+                if let Some(meta) = meta? {
+                    additions.push(CompactedEntry {
+                        id,
+                        size_bytes: meta.size,
+                        last_modified: meta.last_modified,
+                    });
                 }
+            }
+        }
+        // The offset is exclusive. Omit ".sst" to include the lower bound.
+        let offset = self
+            .root_path
+            .clone()
+            .join("compacted")
+            .join(start.to_string());
+        additions.extend(
+            self.list_entries("compacted", ".sst", Some(&offset))
+                .await?,
+        );
+        Ok(additions)
+    }
+
+    /// Listing of compacted SSTs, ascending by ULID, served from the
+    /// incrementally maintained snapshot (see [`CompactedCache`]).
+    pub async fn compacted_entries(self: &Arc<Self>) -> Result<Arc<Vec<CompactedEntry>>, ApiError> {
+        self.compacted_entries_for(None).await
+    }
+
+    /// Check for uploads the live tree references even if another endpoint
+    /// just refreshed the listing before the commit.
+    pub async fn compacted_entries_for(
+        self: &Arc<Self>,
+        manifest: Option<&VersionedManifest>,
+    ) -> Result<Arc<Vec<CompactedEntry>>, ApiError> {
+        let mut inner = self.compacted.inner.lock().await;
+        let gaps = manifest
+            .filter(|m| {
+                inner.fetched_at.is_some() && inner.checked_manifest.is_none_or(|id| m.id() > id)
+            })
+            .map(|m| inner.snapshot.missing_local(m));
+        let missing: Vec<_> = gaps
+            .as_ref()
+            .into_iter()
+            .flat_map(|ids| ids.difference(&inner.unresolved))
+            .copied()
+            .collect();
+        if !missing.is_empty()
+            || inner
+                .fetched_at
+                .is_none_or(|at| at.elapsed() >= self.compacted.ttl)
+        {
+            if let Some(start) = inner.snapshot.incremental_start() {
+                let new = self.compacted_additions(start, missing).await?;
+                inner.snapshot.add(new);
                 inner.fetched_at = Some(Instant::now());
             } else {
                 // Initial fetch or an empty snapshot: no offset, so this is a full sweep.
                 let started = Instant::now();
                 let entries = self.list_entries("compacted", ".sst", None).await?;
-                self.replace_compacted(&mut inner, entries, started.elapsed());
+                Self::replace_compacted(&mut inner, Snapshot::new(entries), started.elapsed());
             }
+        }
+        if let Some(mut gaps) = gaps {
+            gaps.retain(|id| {
+                inner
+                    .snapshot
+                    .entries
+                    .binary_search_by_key(id, |e| e.id)
+                    .is_err()
+            });
+            inner.unresolved = gaps;
+        }
+        if let Some(m) = manifest {
+            inner.checked_manifest = inner.checked_manifest.max(Some(m.id()));
         }
         // Kick a background reconciling sweep when one is due; requests
         // keep serving the snapshot while it pages through the store.
@@ -484,28 +591,41 @@ impl AppState {
         if !inner.sweeping && inner.full_at.is_some_and(|at| at.elapsed() >= interval) {
             inner.sweeping = true;
             let state = self.clone();
-            tokio::spawn(async move { state.full_sweep().await });
+            let before = inner.snapshot.clone();
+            tokio::spawn(async move { state.full_sweep(before).await });
         }
-        Ok(inner.entries.clone())
+        Ok(inner.snapshot.entries.clone())
     }
 
-    async fn full_sweep(self: Arc<Self>) {
-        // Entries created while the sweep's LIST pages stream in may be
-        // missing from its result; the margin below is grafted back from
-        // the snapshot so they cannot read as deletions.
-        let t0 = Utc::now() - chrono::Duration::seconds(1);
+    async fn full_sweep(self: Arc<Self>, before: Snapshot<Ulid>) {
         let started = Instant::now();
         let result = self.list_entries("compacted", ".sst", None).await;
         let dur = started.elapsed();
-        let mut inner = self.compacted.inner.lock().await;
-        inner.sweeping = false;
         match result {
             Ok(swept) => {
-                let merged = graft_recent(swept, &inner.entries, t0);
-                self.replace_compacted(&mut inner, merged, dur);
+                let mut after = Snapshot::new(swept);
+                self.observe(GcKind::Compacted, &before, &after, |r, id| {
+                    r.compacted.contains(&id)
+                })
+                .await;
+
+                let mut inner = self.compacted.inner.lock().await;
+                // Preserve every upload discovered while the LIST was in flight.
+                // Remote LastModified and the dashboard clock need not agree.
+                if !Arc::ptr_eq(&inner.snapshot.entries, &before.entries) {
+                    after.add(
+                        difference(&inner.snapshot.entries, &before.entries)
+                            .cloned()
+                            .collect(),
+                    );
+                }
+                Self::replace_compacted(&mut inner, after, dur);
+                inner.sweeping = false;
             }
             Err(e) => {
                 tracing::warn!("compacted sweep at '{}' failed: {e}", self.db_path);
+                let mut inner = self.compacted.inner.lock().await;
+                inner.sweeping = false;
                 // Try again after a full interval, not immediately.
                 inner.full_at = Some(Instant::now());
             }
@@ -768,6 +888,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn deletions_use_post_listing_references_even_when_the_old_manifest_is_fresh() {
+        for pinned in [false, true] {
+            let store = Arc::new(InMemory::new());
+            let db = slatedb::Db::open("db", store.clone()).await.unwrap();
+            db.close().await.unwrap();
+            let mut state = AppState::new(
+                "db".into(),
+                "memory".into(),
+                store.clone(),
+                Duration::from_secs(3600),
+            );
+            state.manifest_listing = TtlCache::new(Duration::ZERO);
+            let cp = state
+                .admin
+                .create_detached_checkpoint(&Default::default())
+                .await
+                .unwrap();
+            let cached = state.require_manifest(None).await.unwrap();
+            assert_eq!(cached.id(), cp.manifest_id);
+            state.manifest_entries().await.unwrap();
+
+            // Simulate either routine GC after removing the checkpoint, or
+            // a genuine deletion of a file still pinned by a newer manifest.
+            if pinned {
+                state
+                    .admin
+                    .create_detached_checkpoint(&Default::default())
+                    .await
+                    .unwrap();
+            } else {
+                state.admin.delete_checkpoint(cp.id).await.unwrap();
+            }
+            store
+                .delete(&Path::from(format!(
+                    "db/manifest/{:020}.manifest",
+                    cp.manifest_id
+                )))
+                .await
+                .unwrap();
+            state.manifest_entries().await.unwrap();
+            let obs = state.gc_observer.lock().unwrap();
+            let event = obs.events().next().unwrap();
+            assert_eq!(event.id, format!("#{}", cp.manifest_id));
+            assert_eq!(event.referenced, Some(pinned));
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_fresh_manifest_leaves_deletion_unclassified() {
+        let store = Arc::new(InMemory::new());
+        let db = slatedb::Db::open("db", store.clone()).await.unwrap();
+        db.close().await.unwrap();
+        let mut state = AppState::new(
+            "db".into(),
+            "memory".into(),
+            store.clone(),
+            Duration::from_secs(3600),
+        );
+        state.manifest_listing = TtlCache::new(Duration::ZERO);
+        state.require_manifest(None).await.unwrap();
+        for entry in state.manifest_entries().await.unwrap().iter() {
+            store
+                .delete(&Path::from(format!(
+                    "db/manifest/{:020}.manifest",
+                    entry.id
+                )))
+                .await
+                .unwrap();
+        }
+        assert!(state.manifest_entries().await.unwrap().is_empty());
+        let obs = state.gc_observer.lock().unwrap();
+        assert!(obs.events().next().is_some());
+        assert!(obs.events().all(|event| event.referenced.is_none()));
+    }
+
+    #[tokio::test]
     async fn compacted_refresh_is_incremental_between_sweeps() {
         let store: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
         let (u1, u2, u3) = (ulid_at(1000, 1), ulid_at(2000, 2), ulid_at(3000, 3));
@@ -784,11 +980,131 @@ mod tests {
         put_sst(store.as_ref(), u3).await;
         delete_sst(store.as_ref(), u1).await;
         let second = state.compacted_entries().await.unwrap();
-        // u3 arrived via the offset list; u1's deletion stays invisible
-        // until a sweep — proof the refresh did not re-list the directory.
+        // u3 arrived via the offset list. Even within the overlap, u1's
+        // deletion stays invisible until a sweep.
         assert_eq!(
             second.iter().map(|e| e.id).collect::<Vec<_>>(),
             vec![u1, u2, u3]
+        );
+    }
+
+    #[tokio::test]
+    async fn offset_refresh_picks_up_late_and_same_millisecond_uploads_once() {
+        let store = Arc::new(InMemory::new());
+        let state = state_with(store.clone(), CompactedCache::new(Duration::ZERO));
+        let latest = ulid_at(120_000, 10);
+        put_sst(store.as_ref(), latest).await;
+        state.compacted_entries().await.unwrap();
+        let earlier = ulid_at(120_000 - COMPACTED_OVERLAP_MS, 0);
+        let tied = ulid_at(120_000, 9);
+        put_sst(store.as_ref(), tied).await;
+        put_sst(store.as_ref(), earlier).await;
+        let second = state.compacted_entries().await.unwrap();
+        assert_eq!(
+            second.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [earlier, tied, latest]
+        );
+        let third = state.compacted_entries().await.unwrap();
+        assert!(Arc::ptr_eq(&second, &third));
+    }
+
+    #[test]
+    fn overlap_is_bounded_after_a_burst() {
+        let burst = Snapshot::new(
+            (0..COMPACTED_OVERLAP_KEYS + 10)
+                .map(|i| CompactedEntry {
+                    id: ulid_at(120_000, i as u128),
+                    size_bytes: 1,
+                    last_modified: DateTime::UNIX_EPOCH,
+                })
+                .collect(),
+        );
+        assert_eq!(burst.incremental_start(), Some(ulid_at(120_000, 10)));
+    }
+
+    #[tokio::test]
+    async fn isolated_old_gaps_do_not_widen_the_incremental_listing() {
+        let store = Arc::new(InMemory::new());
+        let state = state_with(store.clone(), CompactedCache::new(Duration::ZERO));
+        let missing = ulid_at(1, 0);
+        let late = ulid_at(2, 0);
+        let unrelated = ulid_at(3, 0);
+        let start = ulid_at(120_000, 0);
+        for id in [late, unrelated, start] {
+            put_sst(store.as_ref(), id).await;
+        }
+        let entries = state
+            .compacted_additions(start, vec![late, missing, start])
+            .await
+            .unwrap();
+        assert_eq!(
+            entries.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [late, start]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_manifest_recovers_uploads_older_than_the_overlap_even_with_a_hot_listing() {
+        use slatedb::config::{FlushOptions, FlushType};
+        let store = Arc::new(InMemory::new());
+        let state = state_with(
+            store.clone(),
+            CompactedCache::new(Duration::from_secs(3600)),
+        );
+        // A newer upload already advanced the cursor before the live one landed.
+        let future = ulid_at(Ulid::new().timestamp_ms() + COMPACTED_OVERLAP_MS * 2, 1);
+        put_sst(store.as_ref(), future).await;
+        state.compacted_entries().await.unwrap();
+        let db = slatedb::Db::open("db", store.clone()).await.unwrap();
+        db.put(b"a", b"v").await.unwrap();
+        db.flush_with_options(FlushOptions {
+            flush_type: FlushType::MemTable,
+        })
+        .await
+        .unwrap();
+        db.close().await.unwrap();
+        let m = state.require_manifest(None).await.unwrap();
+        let live = m.l0()[0].sst.id.value();
+        let result = state.compacted_entries_for(Some(&m)).await.unwrap();
+        assert_eq!(
+            result.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [live, future]
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_preserves_concurrent_additions_regardless_of_store_clock() {
+        let store = Arc::new(InMemory::new());
+        let state = state_with(
+            store.clone(),
+            CompactedCache::new(Duration::from_secs(3600)),
+        );
+        let old = ulid_at(5_000, 1);
+        let late = ulid_at(1_000, 2);
+        put_sst(store.as_ref(), old).await;
+        state.compacted_entries().await.unwrap();
+        let before = state.compacted.inner.lock().await.snapshot.clone();
+        // The background LIST missed this entry but an incremental LIST
+        // saw it between the sweep's start and publication.
+        state
+            .compacted
+            .inner
+            .lock()
+            .await
+            .snapshot
+            .add(vec![CompactedEntry {
+                id: late,
+                size_bytes: 1,
+                last_modified: DateTime::UNIX_EPOCH,
+            }]);
+        delete_sst(store.as_ref(), old).await;
+        state.clone().full_sweep(before).await;
+        let result = state.compacted_entries().await.unwrap();
+        assert_eq!(result.iter().map(|e| e.id).collect::<Vec<_>>(), [late]);
+        let obs = state.gc_observer.lock().unwrap();
+        assert_eq!(
+            obs.events().map(|e| &e.id).collect::<Vec<_>>(),
+            [&old.to_string()]
         );
     }
 
@@ -798,9 +1114,7 @@ mod tests {
         let (u1, u2) = (ulid_at(1000, 1), ulid_at(2000, 2));
         put_sst(store.as_ref(), u1).await;
         put_sst(store.as_ref(), u2).await;
-        // Sweeps due immediately after the seeding call. The deletion still
-        // takes ~1s to surface: the sweep's recent-write graft keeps the
-        // just-written u1 until it ages past the race margin.
+        // Sweeps are due immediately after the seeding call.
         let state = state_with(
             store.clone(),
             CompactedCache::with_schedule(Duration::ZERO, Duration::ZERO, 0),
@@ -825,27 +1139,5 @@ mod tests {
         assert!(obs
             .events()
             .any(|e| e.kind == GcKind::Compacted && e.id == u1.to_string()));
-    }
-
-    #[test]
-    fn graft_recent_keeps_only_young_missing_entries() {
-        let t0 = Utc::now();
-        let entry = |ulid: Ulid, at: DateTime<Utc>| CompactedEntry {
-            id: ulid,
-            size_bytes: 1,
-            last_modified: at,
-        };
-        let (u1, u2, u3) = (ulid_at(1, 1), ulid_at(2, 2), ulid_at(3, 3));
-        let snapshot = vec![
-            entry(u1, t0 - chrono::Duration::seconds(30)), // old, deleted
-            entry(u2, t0 - chrono::Duration::seconds(20)), // still listed
-            entry(u3, t0 + chrono::Duration::seconds(1)),  // young, raced
-        ];
-        let swept = vec![entry(u2, t0 - chrono::Duration::seconds(20))];
-        let merged = graft_recent(swept, &snapshot, t0);
-        assert_eq!(
-            merged.iter().map(|e| e.id).collect::<Vec<_>>(),
-            vec![u2, u3]
-        );
     }
 }
