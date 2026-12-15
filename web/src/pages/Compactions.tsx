@@ -87,11 +87,16 @@ function History({ versions }: { versions: VersionedCompactionsDto[] }) {
           </div>
           <div className="flex items-center gap-1.5 sm:gap-2">
             {(segments.size > 1 || filter) && (
-              <select aria-label="Segment" className={`${control} max-w-29 sm:max-w-48`} value={filter}
-                onChange={e => { setSegment(e.target.value); setPage(0) }}>
-                <option value="">All segments</option>
-                {[...segments].sort(([a], [b]) => a.localeCompare(b)).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
-              </select>
+              <div className="relative flex items-center">
+                <select aria-label="Segment" className={`${control} max-w-29 appearance-none pr-6 sm:max-w-48 sm:pr-8`} value={filter}
+                  onChange={e => { setSegment(e.target.value); setPage(0) }}>
+                  <option value="">All segments</option>
+                  {[...segments].sort(([a], [b]) => a.localeCompare(b)).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
+                </select>
+                <svg className="pointer-events-none absolute right-1.5 text-ink-4 sm:right-2.5" width="14" height="14" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M5 8l5 5 5-5" />
+                </svg>
+              </div>
             )}
             <button className={`${control} inline-flex items-center gap-1.5`} aria-haspopup="dialog"
               onClick={() => { setSelected(undefined); setComparison(versions) }}>

@@ -1,8 +1,9 @@
-import { useLayoutEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import {
   compactionTimeline, destination, elapsed, inputs, preciseClock, workerGroup,
   type JobBar, type JobHistory, type Phase, type WorkerRun,
 } from '../lib/compactionTimeline'
+import { ESCAPE_SOFT, useEscape } from '../lib/escape'
 import { formatBytes } from '../lib/format'
 import { EstimatedInput, jobOutputs } from './CompactionJobs'
 import { SegmentedControl } from './SegmentedControl'
@@ -27,7 +28,12 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
   const [selected, setSelected] = useState<number>()
   const [hover, setHover] = useState<{ key: string; button: HTMLButtonElement }>()
   const { start, end, hasHistory, lanes, runs, times } = compactionTimeline(rows, seconds, now)
-  const at = selected !== undefined && times.includes(selected) ? selected : times.at(-1)
+  const at = times.find(time => time === selected)
+  // Once a selection leaves the window, widening the range shouldn't revive it.
+  useEffect(() => {
+    if (selected !== undefined && at === undefined) setSelected(undefined)
+  }, [selected, at])
+  useEscape(at !== undefined, () => setSelected(undefined), ESCAPE_SOFT)
   const position = (ms: number) => Math.max(0, Math.min(100, (ms - start) / (end - start) * 100))
   const phases: Phase[] = ['submitted', 'scheduled', 'running', 'commit']
   if (lanes.some(l => l.bars.some(b => b.row.job.status === 'failed'))) phases.push('failed')
@@ -107,6 +113,7 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
                     const right = position(bar.end)
                     const intervals = bar.intervals.filter(i => i.end >= start)
                     const run = intervals.filter(i => i.phase === 'running').at(-1)
+                    const pressed = run && at === run.start
                     const show = (button: HTMLButtonElement) => { setHover({ key, button }); actions.onHighlight(id) }
                     const hide = () => { setHover(undefined); actions.onHighlight() }
                     return (
@@ -114,11 +121,15 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
                         <button
                           aria-label={`Job ${id} · ${row.segment} · ${inputs(row.job)} to ${destination(row.job)} · ${row.job.status}`}
                           aria-describedby={hover?.key === key ? 'compaction-job-tooltip' : undefined}
-                          aria-pressed={run ? at === run.start : undefined}
+                          aria-pressed={pressed}
                           aria-haspopup={run ? undefined : 'dialog'}
                           className={`absolute flex h-[26px] min-w-1 cursor-pointer items-center rounded-sm focus-visible:outline-accent ${id === actions.highlight ? 'ring-1 ring-accent' : ''}`}
                           style={{ top: 6 + bar.track * 26, left: `min(${left}%, 100% - 4px)`, width: right - left + '%' }}
-                          onClick={() => { hide(); if (run) setSelected(run.start); else actions.onOpen(row) }}
+                          onClick={() => {
+                            hide()
+                            if (run) setSelected(pressed ? undefined : run.start)
+                            else actions.onOpen(row)
+                          }}
                           onPointerEnter={e => { if (e.pointerType === 'mouse') show(e.currentTarget) }}
                           onPointerLeave={hide} onBlur={hide}
                           onFocus={e => { if (e.target.matches(':focus-visible')) show(e.currentTarget) }}
@@ -145,11 +156,11 @@ export function CompactionTimeline({ rows, now, paused, onTogglePause, ...action
           {at !== undefined && (
             <WorkerTimes {...actions} times={times} at={at} runs={runs} onSelect={setSelected} />
           )}
-          <p role="status" className="mt-2 border-t border-ink-7/70 pt-2.5 text-[11px] text-ink-4">
-            {paused ? (
-              <><span className="font-semibold text-accent-high">Paused at {clock.format(end)}.</span> The Jobs list is live.</>
-            ) : 'Times estimated from compaction version writes. Active jobs extend to now.'}
-          </p>
+          {paused && (
+            <p role="status" className="mt-2 border-t border-ink-7/70 pt-2.5 text-[11px] text-ink-4">
+              <span className="font-semibold text-accent-high">Paused at {clock.format(end)}.</span> The Jobs list is live.
+            </p>
+          )}
         </>
       )}
     </section>
@@ -219,7 +230,7 @@ function JobTooltip({ bar, button, center }: { bar: JobBar; button: HTMLButtonEl
 }
 
 function WorkerTimes({ runs, times, at, onSelect, onOpen, onHighlight, highlight }: Actions & {
-  runs: WorkerRun[]; times: number[]; at: number; onSelect: (time: number) => void
+  runs: WorkerRun[]; times: number[]; at: number; onSelect: (time?: number) => void
 }) {
   const { group, start, width } = workerGroup(runs, at)
   const index = times.indexOf(at)
@@ -233,7 +244,7 @@ function WorkerTimes({ runs, times, at, onSelect, onOpen, onHighlight, highlight
             {group.length} {group.length === 1 ? 'job' : 'jobs'} running at {preciseClock.format(at)}
           </p>
         </div>
-        <div className="flex divide-x divide-ink-7 rounded-md border border-ink-7 text-ink-3">
+        <div className="flex shrink-0 divide-x divide-ink-7 rounded-md border border-ink-7 text-ink-3">
           {[-1, 1].map(dir => (
             <button key={dir} aria-label={dir === -1 ? 'Previous start time' : 'Next start time'}
               className="grid size-8 cursor-pointer place-items-center enabled:hover:bg-surface-0 disabled:cursor-default disabled:opacity-35"
@@ -243,6 +254,13 @@ function WorkerTimes({ runs, times, at, onSelect, onOpen, onHighlight, highlight
               </svg>
             </button>
           ))}
+          <button type="button" aria-label="Clear worker time selection" title="Clear selection"
+            className="grid size-8 cursor-pointer place-items-center hover:bg-surface-0"
+            onClick={() => onSelect()}>
+            <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" aria-hidden="true">
+              <path d="m5 5 10 10M15 5 5 15" />
+            </svg>
+          </button>
         </div>
       </div>
       <div className={`${grid} mt-3 h-6 text-[10px] text-ink-4 sm:text-[11px]`}>
