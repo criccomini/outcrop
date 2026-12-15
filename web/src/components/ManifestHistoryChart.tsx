@@ -7,7 +7,7 @@ import { ChartLegend, dateClock, TimeBarChart, useChartWidth } from './TimeBarCh
 export const changes = {
   flush: {
     label: 'Flush', plural: 'Flushes', color: 'text-teal-700', barOpacity: 0.75,
-    icon: 'M12 3v12m-5-5 5 5 5-5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3',
+    icon: 'M12 2v9M8 7l4 4 4-4M6.5 10.5 2 13l10 5 10-5-4.5-2.5M2 17l10 5 10-5',
   },
   compaction: {
     label: 'Compaction', plural: 'Compactions', color: 'text-accent', barOpacity: 0.95,
