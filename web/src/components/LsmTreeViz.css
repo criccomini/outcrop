@@ -226,34 +226,3 @@
   .lsm-metrics > div:not(:first-child) { padding-left: clamp(12px, 2vw, 28px); }
   .lsm-metrics > div:not(:last-child) { padding-right: 8px; }
 }
-
-.lsm-timeline {
-  appearance: none;
-  height: 30px;
-  min-width: 0;
-  flex: 1;
-  cursor: pointer;
-  border-radius: 4px;
-  background:
-    linear-gradient(to right, var(--color-accent) var(--position), var(--color-ink-7) var(--position))
-    center / 100% 4px no-repeat;
-}
-
-.lsm-timeline::-webkit-slider-thumb {
-  appearance: none;
-  width: 14px;
-  height: 14px;
-  border: 2px solid white;
-  border-radius: 50%;
-  background: var(--color-accent);
-  box-shadow: 0 0 0 1px var(--color-accent), var(--shadow-sm);
-}
-
-.lsm-timeline::-moz-range-thumb {
-  width: 10px;
-  height: 10px;
-  border: 2px solid white;
-  border-radius: 50%;
-  background: var(--color-accent);
-  box-shadow: 0 0 0 1px var(--color-accent), var(--shadow-sm);
-}

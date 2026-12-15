@@ -33,7 +33,8 @@ decode.
 - **Understands SlateDB**: semantic manifest diffs, a narrated activity
   feed, GC-accurate garbage accounting, health alerts.
 - **Visualizes the LSM**: level sizes, key-range coverage (read amp),
-  per-SST drill-down, manifest-history scrubber.
+  per-SST drill-down, and a timeline of retained manifests by write time.
+  Taller ticks group nearby versions. Use the arrows to step through them.
 - **REST API with OpenAPI**: everything the UI shows is JSON; spec and
   interactive reference at `/api/docs`.
 - **Prometheus metrics** at `/metrics`.

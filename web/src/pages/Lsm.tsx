@@ -46,6 +46,12 @@ export default function Lsm() {
 
   // A different manifest can have a different set of segment indices.
   function viewManifest(id: number | undefined) {
+    // The listing can be a version ahead of the tree during a live refresh.
+    // Picking the newest tick then needs a fresh summary at the same URL.
+    if (id === undefined && manifestId === undefined) {
+      void query.refetch()
+      return
+    }
     setParams(id === undefined ? {} : { manifest_id: String(id) }, {
       replace: true,
     })
@@ -54,6 +60,11 @@ export default function Lsm() {
   return (
     <div>
       <h1 className="text-3xl">LSM Tree</h1>
+      {query.isError && manifestId !== undefined && (
+        <button className="my-3 cursor-pointer text-sm font-medium text-accent-high hover:underline" onClick={() => viewManifest(undefined)}>
+          Go live
+        </button>
+      )}
       <QueryGate query={query}>
         {(lsm) => (
           <div className="mt-5 space-y-4">
