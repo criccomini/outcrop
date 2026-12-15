@@ -10,7 +10,7 @@ use futures::TryStreamExt;
 use slatedb::admin::{Admin, AdminBuilder};
 use slatedb::manifest::VersionedManifest;
 use slatedb::object_store::path::Path;
-use slatedb::object_store::ObjectStore;
+use slatedb::object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
 use slatedb::SstReader;
 use ulid::Ulid;
 
@@ -302,6 +302,24 @@ impl AppState {
             None => self.latest_manifest().await?.ok_or_else(|| {
                 ApiError::NotFound(format!("no manifest found at '{}'", self.db_path))
             }),
+        }
+    }
+
+    /// Point lookup for a specific object, including uploads that finished
+    /// after our last listing of this DB.
+    pub async fn compacted_metadata(&self, ulid: Ulid) -> Result<Option<ObjectMeta>, ApiError> {
+        let path = self
+            .root_path
+            .clone()
+            .join("compacted")
+            .join(format!("{ulid}.sst"));
+        match self.object_store.head(&path).await {
+            Ok(meta) => Ok(Some(meta)),
+            Err(slatedb::object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => {
+                tracing::debug!("reading metadata for '{path}': {e}");
+                Err(ApiError::Internal("error reading SST metadata".into()))
+            }
         }
     }
 

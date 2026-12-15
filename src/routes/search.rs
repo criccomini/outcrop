@@ -1,4 +1,6 @@
-use axum::extract::Query;
+use std::sync::Arc;
+
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::Deserialize;
 use slatedb::manifest::{SortedRun, SsTableView, VersionedManifest};
@@ -9,7 +11,8 @@ use crate::dto::{
     SearchSstObjectDto,
 };
 use crate::error::ApiError;
-use crate::routes::DbState;
+use crate::registry::Registry;
+use crate::routes::{ssts::sst_owner, DbPathParam, DbState};
 
 /// Newest manifests scanned per search; each cold manifest is one GET
 /// (warmed via the immutable LRU afterwards).
@@ -78,6 +81,8 @@ fn manifest_places(m: &VersionedManifest, ulid: &Ulid) -> Vec<String> {
 ))]
 pub async fn search(
     DbState(state): DbState,
+    State(registry): State<Arc<Registry>>,
+    Path(DbPathParam { db }): Path<DbPathParam>,
     Query(params): Query<SearchParams>,
 ) -> Result<Json<SearchDto>, ApiError> {
     let query = params.q.trim().to_string();
@@ -100,15 +105,17 @@ pub async fn search(
     };
 
     if let Some(ulid) = ulid {
-        // The object itself.
-        let compacted = state.compacted_entries().await?;
-        if let Ok(index) = compacted.binary_search_by_key(&ulid, |e| e.id) {
-            let entry = &compacted[index];
-            out.sst_object = Some(SearchSstObjectDto {
-                location: format!("{}/compacted/{ulid}.sst", state.db_path),
-                size_bytes: entry.size_bytes,
-                last_modified: entry.last_modified,
-            });
+        // One HEAD on the physical owner avoids listing its whole compacted/
+        // directory and sees late uploads even before the next sweep.
+        if let Some(owner) = sst_owner(&registry, &db, state.clone(), ulid).await? {
+            out.sst_object = owner
+                .compacted_metadata(ulid)
+                .await?
+                .map(|meta| SearchSstObjectDto {
+                    location: meta.location.to_string(),
+                    size_bytes: meta.size,
+                    last_modified: meta.last_modified,
+                });
         }
 
         // Manifests referencing it, newest first.
@@ -185,15 +192,17 @@ pub async fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use slatedb::admin::AdminBuilder;
+    use crate::config::Store;
+    use crate::discovery::ScanLimits;
+    use crate::routes::ssts;
+    use slatedb::admin::{AdminBuilder, CloneSourceSpec};
     use slatedb::config::{FlushOptions, FlushType};
     use slatedb::object_store::memory::InMemory;
-    use std::sync::Arc;
+    use slatedb::object_store::{path::Path as ObjectPath, ObjectStoreExt};
+    use std::time::Duration;
 
-    #[tokio::test]
-    async fn repeated_physical_sst_has_one_hit_per_location() {
-        let store = Arc::new(InMemory::new());
-        let db = slatedb::Db::open("search", store.clone()).await.unwrap();
+    async fn seed_sst(store: Arc<InMemory>, path: &str) -> SsTableView {
+        let db = slatedb::Db::open(path, store.clone()).await.unwrap();
         db.put(b"a", b"1").await.unwrap();
         db.flush_with_options(FlushOptions {
             flush_type: FlushType::MemTable,
@@ -201,9 +210,101 @@ mod tests {
         .await
         .unwrap();
         db.close().await.unwrap();
-        let admin = AdminBuilder::new("search", store).build();
+        let admin = AdminBuilder::new(path, store).build();
         let manifest = admin.read_manifest(None).await.unwrap().unwrap();
-        let mut first = manifest.l0()[0].clone();
+        manifest.l0()[0].clone()
+    }
+
+    fn registry(store: Arc<InMemory>, root: &str) -> Arc<Registry> {
+        Arc::new(Registry::new(
+            vec![Store {
+                name: "mem".into(),
+                provider: "memory".into(),
+                object_store: store,
+                roots: vec![root.into()],
+            }],
+            ScanLimits::default(),
+            Duration::from_secs(60),
+            Duration::from_secs(5),
+        ))
+    }
+
+    async fn lookup(registry: &Arc<Registry>, db: &str, ulid: Ulid) -> SearchDto {
+        search(
+            DbState(registry.resolve(db).await.unwrap()),
+            State(registry.clone()),
+            Path(DbPathParam { db: db.into() }),
+            Query(SearchParams {
+                q: ulid.to_string(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0
+    }
+
+    #[tokio::test]
+    async fn root_sst_search_reflects_object_changes_between_listings() {
+        let store = Arc::new(InMemory::new());
+        let ulid = seed_sst(store.clone(), "").await.sst.id.value();
+        let registry = registry(store.clone(), "");
+        let state = registry.resolve("mem:").await.unwrap();
+        state.compacted_entries().await.unwrap();
+
+        let original = ObjectPath::from(format!("compacted/{ulid}.sst"));
+        let late = Ulid::nil();
+        let path = format!("compacted/{late}.sst");
+        store
+            .copy(&original, &ObjectPath::from(path.as_str()))
+            .await
+            .unwrap();
+        store.delete(&original).await.unwrap();
+        let result = lookup(&registry, "mem:", late).await;
+        assert_eq!(result.sst_object.unwrap().location, path);
+        let deleted = lookup(&registry, "mem:", ulid).await;
+        assert!(deleted.sst_object.is_none());
+        assert!(!deleted.manifests.is_empty());
+    }
+
+    #[tokio::test]
+    async fn inherited_ssts_resolve_only_to_discovered_parents() {
+        let store = Arc::new(InMemory::new());
+        let ulid = seed_sst(store.clone(), "parent").await.sst.id.value();
+        AdminBuilder::new("clone", store.clone())
+            .build()
+            .create_clone_builder_from_source(CloneSourceSpec::new("parent"))
+            .build()
+            .await
+            .unwrap();
+
+        for root in ["", "clone"] {
+            let registry = registry(store.clone(), root);
+            let result = lookup(&registry, "mem:clone", ulid).await;
+            assert!(!result.manifests.is_empty());
+            let detail = ssts::get_one(
+                DbState(registry.resolve("mem:clone").await.unwrap()),
+                State(registry),
+                Path(("mem:clone".to_owned(), ulid.to_string())),
+                Query(Default::default()),
+            )
+            .await;
+            if root.is_empty() {
+                let detail = detail.unwrap().0;
+                let object = result.sst_object.unwrap();
+                assert_eq!(detail.location, format!("parent/compacted/{ulid}.sst"));
+                assert_eq!(detail.location, object.location);
+                assert_eq!(detail.size_bytes, object.size_bytes);
+                assert!(!detail.index.blocks.is_empty());
+            } else {
+                assert!(result.sst_object.is_none());
+                assert!(matches!(detail, Err(ApiError::NotFound(_))));
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn repeated_physical_sst_has_one_hit_per_location() {
+        let mut first = seed_sst(Arc::new(InMemory::new()), "search").await;
         let physical = first.sst.id.value();
         first.id = Ulid::new();
         let mut second = first.clone();

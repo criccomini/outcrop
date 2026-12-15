@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use axum::extract::{Path, Query};
+use axum::extract::{Path, Query, State};
 use axum::Json;
 use serde::Deserialize;
 use ulid::Ulid;
@@ -8,17 +8,42 @@ use ulid::Ulid;
 use crate::convert::key_dto;
 use crate::dto::{BlockIndexDto, BlockMetaDto, SstDetailDto, SstInfoDto, SstStatsDto};
 use crate::error::ApiError;
+use crate::registry::Registry;
 use crate::routes::DbState;
+use crate::state::AppState;
 
 /// Cap on block-index entries returned; large SSTs can have tens of
 /// thousands of blocks.
 const MAX_INDEX_BLOCKS: usize = 2000;
 
-#[derive(Deserialize, utoipa::IntoParams)]
+#[derive(Default, Deserialize, utoipa::IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct SstParams {
     /// Number of block-index entries to return (default and maximum 2000).
     block_limit: Option<usize>,
+}
+
+/// A shallow clone keeps inherited files in their original DBs. Only
+/// follow a manifest's reference to a DB discovered in the same store,
+/// so a clone cannot extend the dashboard's configured scope.
+pub(super) async fn sst_owner(
+    registry: &Registry,
+    db: &str,
+    state: Arc<AppState>,
+    ulid: Ulid,
+) -> Result<Option<Arc<AppState>>, ApiError> {
+    if let Some(manifest) = state.latest_manifest().await? {
+        if let Some(parent) = manifest
+            .external_dbs()
+            .iter()
+            .find(|ext| ext.sst_ids.iter().any(|id| id.value() == ulid))
+        {
+            return Ok(db
+                .split_once(':')
+                .and_then(|(store, _)| registry.state_for(&format!("{store}:{}", parent.path))));
+        }
+    }
+    Ok(Some(state))
 }
 
 #[utoipa::path(get, path = "/api/dbs/{db}/ssts/{ulid}", operation_id = "get_sst", tag = "ssts", params(crate::routes::DbPathParam, ("ulid" = String, Path, description = "Compacted SST ULID"), SstParams), responses(
@@ -28,7 +53,8 @@ pub struct SstParams {
 ))]
 pub async fn get_one(
     DbState(state): DbState,
-    Path((_, ulid_str)): Path<(String, String)>,
+    State(registry): State<Arc<Registry>>,
+    Path((db, ulid_str)): Path<(String, String)>,
     Query(params): Query<SstParams>,
 ) -> Result<Json<Arc<SstDetailDto>>, ApiError> {
     let limit = params
@@ -37,6 +63,10 @@ pub async fn get_one(
         .min(MAX_INDEX_BLOCKS);
     let ulid = Ulid::from_string(&ulid_str)
         .map_err(|_| ApiError::BadRequest(format!("invalid SST ULID '{ulid_str}'")))?;
+    let missing = || ApiError::NotFound(format!("SST {ulid} could not be opened (possibly GC'd)"));
+    let state = sst_owner(&registry, &db, state, ulid)
+        .await?
+        .ok_or_else(missing)?;
 
     if let Some(detail) = state.sst_details.get(&ulid) {
         return Ok(Json(apply_block_limit(detail, limit)));
@@ -46,7 +76,7 @@ pub async fn get_one(
         // The underlying error embeds object-store details (e.g. local
         // filesystem paths); log it server-side, don't return it.
         tracing::debug!("opening SST {ulid}: {e}");
-        ApiError::NotFound(format!("SST {ulid} could not be opened (possibly GC'd)"))
+        missing()
     })?;
 
     let meta = file.metadata().await.map_err(ApiError::from)?;
