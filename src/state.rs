@@ -361,17 +361,47 @@ impl AppState {
     }
 
     pub async fn manifest_entries(&self) -> Result<Arc<Vec<ObjectEntry<u64>>>, ApiError> {
+        self.manifest_entries_since(None).await
+    }
+
+    /// Checkpoint availability must be evaluated against a listing that
+    /// includes the manifest describing the checkpoints. Either cache can
+    /// refresh first. If the LIST is ahead, use its newest immutable version.
+    pub async fn manifest_snapshot(
+        &self,
+    ) -> Result<(Arc<VersionedManifest>, Arc<Vec<ObjectEntry<u64>>>), ApiError> {
+        let m = self.require_manifest(None).await?;
+        let entries = self.manifest_entries_since(Some(m.id())).await?;
+        let manifest = match entries.last() {
+            Some(last) if last.id == m.id() => m,
+            Some(last) if last.id > m.id() => self.require_manifest(Some(last.id)).await?,
+            _ => {
+                return Err(ApiError::Internal(
+                    "manifest listing is behind the latest manifest".into(),
+                ))
+            }
+        };
+        Ok((manifest, entries))
+    }
+
+    async fn manifest_entries_since(
+        &self,
+        min_id: Option<u64>,
+    ) -> Result<Arc<Vec<ObjectEntry<u64>>>, ApiError> {
         self.manifest_listing
-            .get_with(|| async {
-                let entries = self.list_entries("manifest", ".manifest", None).await?;
-                self.observe(
-                    GcKind::Manifest,
-                    &entries,
-                    |obs| &mut obs.prev_manifests,
-                    |r, id| id == r.manifest_id || r.checkpoint_manifests.contains(&id),
-                );
-                Ok(entries)
-            })
+            .get_matching(
+                |entries| min_id.is_none_or(|id| entries.last().is_some_and(|e| e.id >= id)),
+                |_| async {
+                    let entries = self.list_entries("manifest", ".manifest", None).await?;
+                    self.observe(
+                        GcKind::Manifest,
+                        &entries,
+                        |obs| &mut obs.prev_manifests,
+                        |r, id| id == r.manifest_id || r.checkpoint_manifests.contains(&id),
+                    );
+                    Ok(entries)
+                },
+            )
             .await
     }
 

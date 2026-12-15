@@ -12,9 +12,7 @@ use crate::warnings::compute_warnings;
     (status = 404, description = "Unknown database or missing resource", body = crate::dto::ErrorDto),
 ))]
 pub async fn overview(DbState(state): DbState) -> Result<Json<OverviewDto>, ApiError> {
-    let m = state.require_manifest(None).await?;
-
-    let entries = state.manifest_entries().await?;
+    let (m, entries) = state.manifest_snapshot().await?;
     // RoundDown: the latest tracked timestamp at or before the last L0 seq.
     // RoundUp would return None at the tail of the tracker.
     let last_l0_approx_time = m

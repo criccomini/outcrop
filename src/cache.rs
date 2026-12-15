@@ -24,13 +24,28 @@ impl<T> TtlCache<T> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, E>>,
     {
+        self.get_matching(|_| true, |_| fetch()).await
+    }
+
+    /// Require a compatible snapshot as well as a fresh TTL. Check under
+    /// the refresh lock so callers needing the same update share one read.
+    /// A refresh can diff its result against the previous successful value.
+    pub async fn get_matching<F, Fut, E>(
+        &self,
+        accepts: impl FnOnce(&T) -> bool,
+        fetch: F,
+    ) -> Result<Arc<T>, E>
+    where
+        F: FnOnce(Option<Arc<T>>) -> Fut,
+        Fut: Future<Output = Result<T, E>>,
+    {
         let mut slot = self.slot.lock().await;
         if let Some((at, value)) = slot.as_ref() {
-            if at.elapsed() < self.ttl {
+            if at.elapsed() < self.ttl && accepts(value) {
                 return Ok(value.clone());
             }
         }
-        let value = Arc::new(fetch().await?);
+        let value = Arc::new(fetch(slot.as_ref().map(|(_, v)| v.clone())).await?);
         *slot = Some((Instant::now(), value.clone()));
         Ok(value)
     }
