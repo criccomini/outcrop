@@ -80,12 +80,21 @@ export default function Lsm() {
                 <div
                   role="group"
                   aria-labelledby="lsm-segment-label"
-                  className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-ink-7/80 bg-surface-0/60 px-4 py-3"
+                  aria-describedby="lsm-segment-rule"
+                  className="flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-ink-7/80 bg-surface-0/60 px-4 py-3"
                 >
-                  <span id="lsm-segment-label" className="text-xs font-medium text-ink-3">
-                    Segment <span className="font-normal text-ink-4">(key prefix)</span>
-                  </span>
-                  <div className="order-last flex w-full flex-wrap gap-1.5 md:order-none md:w-auto">
+                  <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 text-xs md:flex-col">
+                    <span id="lsm-segment-label" className="font-semibold text-ink-2">Segment</span>
+                    <span id="lsm-segment-rule" className="max-w-full text-ink-4">
+                      Key prefix
+                      {lsm.segment_extractor_name === 'first-slash'
+                        ? ' through the first slash'
+                        : lsm.segment_extractor_name && (
+                          <> via <code className="break-all">{lsm.segment_extractor_name}</code></>
+                        )}
+                    </span>
+                  </div>
+                  <div className="flex min-w-0 flex-wrap gap-1.5 max-md:w-full">
                     {lsm.root_sst_count > 0 && (
                       <SegmentTab
                         label="root"
@@ -105,12 +114,6 @@ export default function Lsm() {
                       />
                     ))}
                   </div>
-                  {lsm.segment_extractor_name && (
-                    <span className="ml-auto break-all text-[11px] text-ink-4">
-                      <span className="max-[22rem]:sr-only">Extractor </span>
-                      <code className="text-ink-3">{lsm.segment_extractor_name}</code>
-                    </span>
-                  )}
                 </div>
               )}
               <TreeSummary summary={lsm} />
