@@ -185,7 +185,7 @@ function JobTooltip({ bar, button, center }: { bar: JobBar; button: HTMLButtonEl
       className="pointer-events-none absolute z-10 w-72 max-w-[110%] rounded-lg bg-ink-1 px-3 py-2 text-[11px] text-white shadow-lg sm:text-xs"
       style={{ left: `clamp(-10%, ${center}% - 9rem, 100% - 18rem)` }}>
       <div className="flex items-baseline gap-2 font-semibold">
-        Job <span className="font-mono font-normal break-all text-ink-6">{job.id.slice(0, -6)}<b className="text-white">{job.id.slice(-6)}</b></span>
+        Job <span className="font-mono font-normal break-all text-ink-6">{job.id}</span>
       </div>
       <div className="mt-1 font-semibold">{inputs(job)} → {destination(job)}</div>
       <div className="mt-2 grid grid-cols-[1fr_auto_auto] items-center gap-x-2 border-t border-white/15 pt-1.5 leading-5 text-ink-7 sm:gap-x-5">

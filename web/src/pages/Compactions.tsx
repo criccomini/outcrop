@@ -9,7 +9,7 @@ import { QueryGate } from '../components/QueryGate'
 import { destination, inputs, jobHistory, type JobHistory } from '../lib/compactionTimeline'
 import { formatBytes, formatRelative, formatTime } from '../lib/format'
 
-const grid = 'grid w-full grid-cols-[3rem_1fr_auto_0.75rem] items-center gap-x-1 gap-y-1 px-3 text-left sm:grid-cols-[0.85fr_0.8fr_2fr_1.3fr_1.5fr_1rem] sm:gap-x-2 sm:px-5'
+const grid = 'grid w-full grid-cols-[3.5rem_2.5rem_minmax(0,1fr)_auto_0.75rem] items-center gap-x-1 gap-y-1 px-3 text-left sm:grid-cols-[var(--id-col,4.5rem)_minmax(4rem,0.8fr)_minmax(4rem,0.8fr)_minmax(0,2fr)_minmax(6.5rem,1.2fr)_minmax(5rem,1.45fr)_1rem] sm:gap-x-2 sm:px-5 @min-[54rem]:[--id-col:13rem]'
 const control = 'h-8 cursor-pointer rounded-md border border-ink-7 bg-surface-1 px-2 text-[11px] font-medium hover:bg-surface-0 focus-visible:outline-accent disabled:cursor-default disabled:opacity-40 sm:px-3 sm:text-xs'
 const pageSize = 50
 
@@ -77,7 +77,7 @@ function History({ versions }: { versions: VersionedCompactionsDto[] }) {
         paused={!!paused} onTogglePause={() => setPaused(paused ? undefined : { history, now })}
         highlight={highlight} onHighlight={setHighlight} onOpen={row => open(row, !paused)}
       />
-      <section ref={jobsPanel} tabIndex={-1} className="scroll-mt-16 rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm outline-none" aria-label="Compaction jobs">
+      <section ref={jobsPanel} tabIndex={-1} className="@container scroll-mt-16 rounded-lg border border-ink-7/60 bg-surface-1 shadow-sm outline-none" aria-label="Compaction jobs">
         <div className="flex flex-wrap items-center justify-between gap-2 px-3 pt-4 pb-2 sm:px-5">
           <div className="flex items-center gap-2">
             <h2 className="font-sans! text-sm font-semibold tracking-tight sm:text-base">Jobs</h2>
@@ -103,7 +103,7 @@ function History({ versions }: { versions: VersionedCompactionsDto[] }) {
           </div>
         </div>
         <div className={`${grid} h-9 border-b border-ink-7 text-xs font-medium text-ink-4 max-sm:hidden`}>
-          <span>Started</span><span>Segment</span><span>Compaction</span><span>Last status</span><span className="text-right">Output</span>
+          <span>Job ID</span><span>Started</span><span>Segment</span><span>Compaction</span><span>Last status</span><span className="text-right">Output</span>
         </div>
         {current.map(row => (
           <JobRow key={row.job.id} row={row} now={now} selected={selected?.row.job.id === row.job.id}
@@ -141,9 +141,14 @@ function JobRow({ row, now, hovered, selected, onHighlight, onOpen }: {
       onClick={() => onOpen(row)}
       onPointerEnter={e => { if (e.pointerType === 'mouse') onHighlight(job.id) }} onPointerLeave={() => onHighlight()}
     >
+      <span className="font-mono text-xs whitespace-nowrap max-sm:text-[11px]" title={job.id}>
+        <span className="sr-only">Job ID </span>
+        <span className="sr-only @min-[54rem]:not-sr-only">{job.id.slice(0, -6)}</span>
+        <span aria-hidden="true" className="@min-[54rem]:hidden">…</span>{job.id.slice(-6)}
+      </span>
       <time className="text-ink-4 max-sm:col-start-1 max-sm:row-start-2 max-sm:text-[10px]" dateTime={iso} title={formatTime(iso)}>{formatRelative(iso, now)}</time>
-      <span className="truncate font-mono max-sm:col-start-1 max-sm:row-start-1" title={row.segment}>{row.segment}</span>
-      <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1 max-sm:col-start-2 max-sm:row-start-1 max-sm:text-[11px]">
+      <span className="truncate font-mono max-sm:col-start-2 max-sm:row-start-2 max-sm:text-[11px]" title={row.segment}>{row.segment}</span>
+      <span className="flex flex-wrap items-center gap-x-1.5 gap-y-1 max-sm:col-span-2 max-sm:col-start-2 max-sm:row-start-1 max-sm:text-[11px]">
         <span className={`hidden size-6 items-center justify-center rounded-md bg-current/10 md:inline-flex ${l0 ? 'text-teal-700' : 'text-accent'}`}>
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
             <path d={l0 ? 'M4 4h4v4H4zM4 16h4v4H4zM11 6c3 0 2 6 6 6h4m-4-4 4 4-4 4M11 18c3 0 2-4 5-5' : 'M4 4h3c5 0 4 8 9 8h4m-4-4 4 4-4 4M4 20h3c3 0 4-3 5-5'} />
@@ -152,7 +157,7 @@ function JobRow({ row, now, hovered, selected, onHighlight, onOpen }: {
         {inputs(job)}<span className="text-ink-4">→</span>
         <span className="font-mono font-semibold">{destination(job)}</span>
       </span>
-      <span className={`flex items-center gap-1.5 text-xs capitalize max-sm:col-start-2 max-sm:row-start-2 max-sm:text-[11px] ${job.status === 'failed' ? 'text-rose-700' : row.live ? 'font-medium text-accent-high' : 'text-ink-4'}`}>
+      <span className={`flex items-center gap-1.5 text-xs capitalize max-sm:col-start-3 max-sm:row-start-2 max-sm:text-[11px] ${job.status === 'failed' ? 'text-rose-700' : row.live ? 'font-medium text-accent-high' : 'text-ink-4'}`}>
         {job.status === 'completed' ? (
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" className="text-teal-700" aria-hidden="true">
             <path d="M3 12a9 9 0 1 0 18 0 9 9 0 1 0-18 0m5 0 3 3 5-6" />
@@ -160,13 +165,13 @@ function JobRow({ row, now, hovered, selected, onHighlight, onOpen }: {
         ) : job.status === 'compacted' ? <NavIcon name="layers" /> : <i className="mx-1 size-1.5 rounded-full bg-current" />}
         {job.status}
       </span>
-      <span className="flex flex-col items-end justify-end gap-x-2 text-right whitespace-nowrap max-sm:col-start-3 max-sm:row-span-2 max-sm:row-start-1 lg:flex-row lg:items-baseline">
+      <span className="flex flex-col items-end justify-end gap-x-2 text-right whitespace-nowrap max-sm:col-start-4 max-sm:row-span-2 max-sm:row-start-1 @min-[54rem]:flex-row @min-[54rem]:items-baseline">
         {files.length ? <>
-          <span className="text-[11px] text-ink-4 max-lg:order-last">{files.length} SST{files.length === 1 ? '' : 's'}{!job.output_ssts.length && ' partial'}</span>
+          <span className="order-last text-[11px] text-ink-4 @min-[54rem]:order-none">{files.length} SST{files.length === 1 ? '' : 's'}{!job.output_ssts.length && ' partial'}</span>
           <span className="font-semibold lg:min-w-16">{formatBytes(files.reduce((n, f) => n + f.est_bytes, 0))}</span>
         </> : '—'}
       </span>
-      <svg width="13" height="13" viewBox="0 0 16 16" stroke="currentColor" strokeWidth="1.6" fill="none" aria-hidden="true" className="text-ink-4 max-sm:col-start-4 max-sm:row-span-2 max-sm:row-start-1">
+      <svg width="13" height="13" viewBox="0 0 16 16" stroke="currentColor" strokeWidth="1.6" fill="none" aria-hidden="true" className="text-ink-4 max-sm:col-start-5 max-sm:row-span-2 max-sm:row-start-1">
         <path d="m6 3 5 5-5 5" />
       </svg>
     </button>
