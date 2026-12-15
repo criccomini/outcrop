@@ -11,7 +11,7 @@ import { QueryGate } from '../components/QueryGate'
 import { SegmentedControl } from '../components/SegmentedControl'
 import { useDbPath } from '../lib/dbroute'
 import {
-  comparePair, historyLimit, manifestHistory, manifestPage, historyWindow, metrics, signedChange,
+  comparePair, historyLimit, historyWindow, isSizeMetric, manifestHistory, manifestPage, metrics, signedChange,
   type ChangeKind, type HistoryRow, type Metric,
 } from '../lib/manifestHistory'
 
@@ -103,6 +103,7 @@ function ManifestHistory({
   const from = pair?.from ?? versions[1]
   const to = pair?.to ?? versions[0]
   const page = rows.slice(0, historyLimit)
+  const comparisonKeys = [metric, ...metricKeys.filter(key => key !== metric)]
 
   function open(row: HistoryRow) {
     setFocus(undefined)
@@ -116,7 +117,7 @@ function ManifestHistory({
           <div className="px-3.5 py-3 sm:px-5 sm:py-4">
             <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-2 max-[380px]:gap-x-1 max-[380px]:[&_button]:min-w-7 max-[380px]:[&_button]:px-1">
               <h2 className="font-sans! text-sm font-semibold tracking-tight max-[360px]:text-[13px] sm:text-base">Manifest history</h2>
-              <div className="ml-auto max-lg:order-last max-lg:w-full max-lg:[&_button]:min-w-0 max-lg:[&_button]:grow max-sm:[&_button]:px-1 max-sm:[&_button]:text-[11px] max-[360px]:[&_button]:text-[10px]">
+              <div className="ml-auto max-xl:order-last max-xl:w-full max-xl:[&_button]:min-w-0 max-xl:[&_button]:grow max-sm:[&>div]:grid max-sm:[&>div]:grid-cols-[.85fr_1.15fr_1fr] max-sm:[&_button]:px-1 max-sm:[&_button]:text-[11px]">
                 <SegmentedControl
                   label="Chart metric"
                   options={metricKeys}
@@ -143,10 +144,10 @@ function ManifestHistory({
                 >Reset</button>
               )}
               <div className="hidden text-xs text-ink-4 md:block">
-                {metricKeys.filter(k => to[k] !== from[k]).slice(0, 2).map(k => (
+                {comparisonKeys.filter(k => to[k] !== from[k]).slice(0, 2).map(k => (
                   <span key={k} className="not-first:before:mx-2 not-first:before:content-['·']">
-                    <b className="font-semibold text-ink-2">{signedChange(to[k] - from[k], k === 'est_total_bytes')}</b>
-                    {k !== 'est_total_bytes' && ` ${k === 'l0_count' ? 'L0' : metrics[k]}`}
+                    <b className="font-semibold text-ink-2">{signedChange(to[k] - from[k], isSizeMetric(k))}</b>
+                    {` ${k === 'l0_count' ? 'L0' : metrics[k]}`}
                   </span>
                 ))}
               </div>
@@ -163,6 +164,7 @@ function ManifestHistory({
       <section className={card} aria-label="Version changes">
         <ManifestChanges
           rows={page} selected={drawer?.row.version.id} filter={filter} onFilter={onFilter}
+          sizeMetric={isSizeMetric(metric) ? metric : 'est_total_bytes'}
           focus={focus} onFocus={setFocus} onOpen={open} activityError={activity.isError}
         />
         <ManifestPager {...manifestPage(versions, ids, end)} latest={end === undefined} onPage={onPage} />

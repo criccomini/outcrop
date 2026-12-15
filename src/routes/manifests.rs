@@ -76,6 +76,7 @@ pub async fn list(
             sorted_run_count: totals.sorted_run_count,
             sst_count: totals.sst_count,
             est_total_bytes: totals.est_total_bytes,
+            manifest_size_bytes: entry.size_bytes,
             checkpoint_count: m.checkpoints().len(),
         });
         state.manifest_summaries.put(entry.id, summary.clone());
@@ -166,6 +167,10 @@ mod tests {
         assert_eq!(first.len(), MANIFEST_LIST_LIMIT);
         assert_eq!(first[0].id, last);
         assert_eq!(first.last().unwrap().id, base + 1);
+        let stored_size = store.head(&path(last)).await.unwrap().size;
+        assert!(stored_size > 0);
+        assert_eq!(first[0].manifest_size_bytes, stored_size);
+        assert_eq!(first[0].est_total_bytes, 0);
         store.delete(&path(last)).await.unwrap();
         let second = page().await.unwrap().0;
         assert_eq!(second.len(), first.len());

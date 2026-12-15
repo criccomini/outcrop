@@ -215,6 +215,26 @@ export function useManifest(id: string) {
   })
 }
 
+// The object size is immutable and usually already in the history page.
+// A direct link may precede the listing, so request only the exact version.
+export function useManifestSize(id?: number) {
+  const db = useDbId()
+  return useQuery<number | null, ApiRequestError>({
+    queryKey: [db, 'manifest-size', id],
+    enabled: id !== undefined,
+    staleTime: Infinity,
+    queryFn: async ({ client }) => {
+      const pages = client.getQueriesData<ManifestSummaryDto[]>({ queryKey: [db, 'manifests'] })
+      for (const [, page] of pages) {
+        const match = page?.find(m => m.id === id)
+        if (match) return match.manifest_size_bytes
+      }
+      const [summary] = await fetchJson<ManifestSummaryDto[]>(`${api(db)}/manifests?start=${id}&end=${id}&limit=1`)
+      return summary?.manifest_size_bytes ?? null
+    },
+  })
+}
+
 export function useManifestDiff(a: number, b: number) {
   const db = useDbId()
   return useQuery<ManifestDiffDto, ApiRequestError>({

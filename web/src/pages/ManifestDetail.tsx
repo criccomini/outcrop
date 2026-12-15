@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom'
-import { useManifest } from '../api/client'
+import { useManifest, useManifestSize } from '../api/client'
 import { useDbPath } from '../lib/dbroute'
 import { JsonTree } from '../components/JsonTree'
 import { Panel, Stat } from '../components/Panel'
@@ -9,6 +9,7 @@ import { manifestTotals } from '../lib/manifest'
 
 export default function ManifestDetail({ id }: { id: string }) {
   const query = useManifest(id)
+  const size = useManifestSize(query.data?.id).data
   const dbPath = useDbPath()
 
   return (
@@ -25,7 +26,11 @@ export default function ManifestDetail({ id }: { id: string }) {
           return (
             <div className="mt-6 space-y-6">
               <div className="grid grid-cols-2 gap-4 md:grid-cols-4">
-                <Stat label="Size" value={formatBytes(bytes)} />
+                <Stat
+                  label="LSM size"
+                  value={formatBytes(bytes)}
+                  sub={size != null && `Manifest size ${formatBytes(size)}`}
+                />
                 <Stat
                   label="SSTs"
                   value={count.toLocaleString()}

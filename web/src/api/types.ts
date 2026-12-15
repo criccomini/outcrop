@@ -360,13 +360,21 @@ export interface components {
             checkpoint_count: number;
             /** Format: int64 */
             compactor_epoch: number;
-            /** Format: int64 */
+            /**
+             * Format: int64
+             * @description Estimated LSM size, counting each referenced SST file once.
+             */
             est_total_bytes: number;
             /** Format: int64 */
             id: number;
             l0_count: number;
             /** Format: date-time */
             last_modified?: string;
+            /**
+             * Format: int64
+             * @description Stored size of the manifest object itself, in bytes.
+             */
+            manifest_size_bytes: number;
             sorted_run_count: number;
             /** @description Number of SST views, including multiple views of a shared file. */
             sst_count: number;

@@ -5,14 +5,21 @@ import { timeBars, type ChartRange } from './timeBars.ts'
 
 export const historyLimit = 50
 const maxChartVersions = 499
+export const sizeMetrics = ['est_total_bytes', 'manifest_size_bytes'] as const
+export type SizeMetric = typeof sizeMetrics[number]
 export const metrics = {
   l0_count: 'L0 SSTs',
   sorted_run_count: 'Runs',
   sst_count: 'SSTs',
-  est_total_bytes: 'Size',
+  est_total_bytes: 'LSM size',
+  manifest_size_bytes: 'Manifest size',
   checkpoint_count: 'Checkpoints',
 }
 export type Metric = keyof typeof metrics
+export function isSizeMetric(metric: Metric): metric is SizeMetric {
+  return sizeMetrics.some(key => key === metric)
+}
+
 export type ChangeKind = 'flush' | 'compaction' | 'checkpoint' | 'other'
 
 export interface HistoryRow {
@@ -151,7 +158,7 @@ export function historyLayout(rows: HistoryRow[], metric: Metric, range: ChartRa
   const end = timed.length ? Math.max(...timed.map(p => p.time)) : 0
   const layout = timeBars(timed, end, range, width)
   const max = Math.max(0, ...layout.bars.map(bar => bar.row.version[metric]))
-  const bytes = metric === 'est_total_bytes'
+  const bytes = isSizeMetric(metric)
   const unit = bytes ? Math.min(5, Math.floor(Math.log2(Math.max(1, max)) / 10)) : 0
   const divisor = 1024 ** unit
   const high = max / divisor

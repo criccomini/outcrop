@@ -154,7 +154,10 @@ pub struct ManifestSummaryDto {
     pub sorted_run_count: usize,
     /// Number of SST views, including multiple views of a shared file.
     pub sst_count: usize,
+    /// Estimated LSM size, counting each referenced SST file once.
     pub est_total_bytes: u64,
+    /// Stored size of the manifest object itself, in bytes.
+    pub manifest_size_bytes: u64,
     pub checkpoint_count: usize,
 }
 

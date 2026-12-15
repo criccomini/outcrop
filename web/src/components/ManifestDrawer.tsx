@@ -4,7 +4,7 @@ import { useManifestDiff } from '../api/client'
 import type { ManifestDiffDto, SstViewDto } from '../api/types'
 import { dbLabel, useDbPath } from '../lib/dbroute'
 import { formatBytes, formatTime } from '../lib/format'
-import { signedChange, type HistoryRow } from '../lib/manifestHistory'
+import { metrics, signedChange, sizeMetrics, type HistoryRow } from '../lib/manifestHistory'
 import { formatEffectiveRange, keyText } from '../lib/range'
 import { Drawer } from './Details'
 
@@ -42,14 +42,18 @@ export function ManifestDrawer({ row, onClose }: { row: HistoryRow; onClose: () 
         <Link className={link} to={dbPath(`/lsm?manifest_id=${version.id}`)}>LSM tree →</Link>
       </div>
       <dl className="my-4 grid grid-cols-2 gap-x-3 gap-y-3 border-y border-ink-7 py-4 tabular-nums">
-        <div className="col-span-2">
-          <dt className="text-xs text-ink-4">Tree size</dt>
-          <dd className="mt-0.5 flex flex-wrap items-center gap-x-2 text-lg font-semibold text-ink-1">
-            {formatBytes(version.est_total_bytes)}
-            {previous && <Delta value={version.est_total_bytes - previous.est_total_bytes} bytes />}
-            <span className="text-xs font-normal text-ink-4">{version.est_total_bytes.toLocaleString()} bytes</span>
-          </dd>
-        </div>
+        {sizeMetrics.map(key => (
+          <div key={key}>
+            <dt className="text-xs text-ink-4">{metrics[key]}</dt>
+            <dd className="mt-0.5">
+              <div className="flex flex-wrap items-center gap-x-2 text-base font-semibold text-ink-1">
+                {formatBytes(version[key])}
+                {previous && <Delta value={version[key] - previous[key]} bytes />}
+              </div>
+              <span className="text-xs text-ink-4">{version[key].toLocaleString()} bytes</span>
+            </dd>
+          </div>
+        ))}
         {(Object.keys(fields) as (keyof typeof fields)[]).map(key => (
           <div key={key}>
             <dt className="text-xs text-ink-4">{fields[key]}</dt>

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { formatRelative } from '../lib/format'
-import { historyLayout, metrics, type ChangeKind, type HistoryRow, type Metric } from '../lib/manifestHistory'
+import { historyLayout, isSizeMetric, metrics, type ChangeKind, type HistoryRow, type Metric } from '../lib/manifestHistory'
 import type { ChartRange } from '../lib/timeBars'
 import { ChartLegend, dateClock, TimeBarChart, useChartWidth } from './TimeBarChart'
 
@@ -58,7 +58,7 @@ export function ManifestHistoryChart({
         })}
         tooltipWidth={13}
         tooltip={bar => ({
-          value: `${bar.value} ${metric === 'est_total_bytes' ? unit : metrics[metric]}`,
+          value: `${bar.value} ${isSizeMetric(metric) ? unit : metrics[metric]}`,
           label: changes[bar.row.kind].label,
         })}
       />

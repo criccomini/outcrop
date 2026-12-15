@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { walLayout } from '../src/lib/wal.ts'
 import {
-  comparePair, historyLayout, historyLimit, historyWindow, manifestHistory, manifestPage, metrics, signedChange,
+  comparePair, historyLayout, historyLimit, historyWindow, isSizeMetric, manifestHistory, manifestPage,
+  metrics, signedChange, sizeMetrics,
 } from '../src/lib/manifestHistory.ts'
 
 const versions = [5916, 5915, 5914, 5913].map((id, i) => ({
@@ -10,6 +11,7 @@ const versions = [5916, 5915, 5914, 5913].map((id, i) => ({
   l0_count: [10, 18, 18, 14][i], sorted_run_count: i === 0 ? 27 : 25,
   sst_count: i < 3 ? 118 : 114, checkpoint_count: i < 2 ? 104 : 103,
   est_total_bytes: [106320301, 106321038, 106321038, 106194935][i],
+  manifest_size_bytes: [36738, 36610, 36512, 36600][i],
 }))
 const empty = {
   l0_added: { count: 0, bytes: 0 }, l0_removed: { count: 0, bytes: 0 },
@@ -181,6 +183,21 @@ test('each metric uses proportional bars from zero, with precise sizes in the to
   const sizes = historyLayout(manifestHistory(versions.slice(0, 2), []), 'est_total_bytes', 180, 340)
   assert.equal(sizes.unit, 'MiB')
   assert.notEqual(sizes.bars[0].value, sizes.bars[1].value)
+})
+
+test('manifest bytes can change while the LSM stays the same', () => {
+  const rows = manifestHistory(versions.slice(1, 3), [])
+  assert.deepEqual(Object.keys(metrics).filter(isSizeMetric), [...sizeMetrics])
+  assert.deepEqual(sizeMetrics.map(key => metrics[key]), ['LSM size', 'Manifest size'])
+  const tree = historyLayout(rows, 'est_total_bytes', 180, 1040)
+  const file = historyLayout(rows, 'manifest_size_bytes', 180, 1040)
+  assert.equal(tree.unit, 'MiB')
+  assert.equal(file.unit, 'KiB')
+  assert.equal(tree.bars[0].fraction, tree.bars[1].fraction)
+  assert.ok(file.bars[0].fraction < file.bars[1].fraction)
+  const { version, previous } = rows[0]
+  const changes = sizeMetrics.map(k => signedChange(version[k] - previous[k], true))
+  assert.deepEqual(changes, ['—', '+98 B'])
 })
 
 test('a compaction that empties L0 keeps a selectable bar on a phone', () => {

@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
 import { formatRelative, formatTime } from '../lib/format'
-import { signedChange, type ChangeKind, type HistoryRow } from '../lib/manifestHistory'
+import { metrics, signedChange, type ChangeKind, type HistoryRow, type SizeMetric } from '../lib/manifestHistory'
 import { changes } from './ManifestHistoryChart'
 
 const kinds = Object.keys(changes) as ChangeKind[]
-const columns = 'grid grid-cols-[minmax(3.5rem,auto)_1fr_auto] items-center gap-x-2 px-3 sm:grid-cols-[1fr_1fr_3.5fr_1fr_1rem] sm:gap-x-3 sm:px-5'
+const columns = 'grid grid-cols-[minmax(3.5rem,auto)_1fr_auto] items-center gap-x-2 px-3 sm:grid-cols-[1fr_1fr_3.5fr_minmax(6.5rem,1fr)_1rem] sm:gap-x-3 sm:px-5'
 const pager = 'cursor-pointer rounded-md border border-ink-7 px-2 py-1.5 enabled:hover:bg-surface-2 disabled:cursor-default disabled:opacity-40 max-[360px]:px-1.5 sm:px-2.5'
 
 function ChangeIcon({ kind }: { kind: ChangeKind }) {
@@ -18,9 +18,10 @@ function ChangeIcon({ kind }: { kind: ChangeKind }) {
 }
 
 export function ManifestChanges({
-  rows, selected, filter, onFilter, focus, onFocus, onOpen, activityError,
+  rows, sizeMetric, selected, filter, onFilter, focus, onFocus, onOpen, activityError,
 }: {
   rows: HistoryRow[]
+  sizeMetric: SizeMetric
   selected?: number
   filter?: ChangeKind
   onFilter: (kind?: ChangeKind) => void
@@ -61,12 +62,12 @@ export function ManifestChanges({
         <span>Version</span>
         <span className="hidden sm:block">Written</span>
         <span>What changed</span>
-        <span className="text-right">Δ size</span>
+        <span className="text-right">Δ {metrics[sizeMetric]}</span>
       </div>
       {visible.map(row => {
         const { version: v, previous, kind, title, tag } = row
         const current = v.id === selected
-        const delta = previous ? v.est_total_bytes - previous.est_total_bytes : 0
+        const delta = previous ? v[sizeMetric] - previous[sizeMetric] : 0
         const age = <time dateTime={v.last_modified} title={formatTime(v.last_modified)} className="text-ink-4">{formatRelative(v.last_modified, now)}</time>
         return (
           <button
