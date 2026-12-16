@@ -5,6 +5,13 @@ digging. **Outcrop** is a **read-only** web dashboard that does the same
 for [SlateDB](https://slatedb.io): it inspects databases directly from
 object storage, layer by layer.
 
+<p align="center">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/lsm.png" />
+    <img src="docs/demo.webp" alt="A one-minute tour of Outcrop, from discovering SlateDB databases and tracing WAL writes to inspecting the LSM tree, compactions, and checkpoint storage" width="880" />
+  </picture>
+</p>
+
 SlateDB keeps all of its state (manifests, WAL SSTs, L0 SSTs, sorted runs,
 checkpoints) in the object store, so the dashboard needs no cooperation from
 the running writer. It performs **zero writes**: only manifest reads, SST
@@ -13,12 +20,11 @@ metadata reads, and object listings.
 Built against SlateDB **0.18.x**; older or newer manifest formats may not
 decode.
 
+<details>
+<summary><strong>Screenshots</strong></summary>
 <p align="center">
   <img src="docs/lsm.png" alt="LSM Tree page: levels by size and key-range coverage for a 75 GiB database" width="780" />
 </p>
-
-<details>
-<summary><strong>More screenshots</strong></summary>
 <p align="center">
   <img src="docs/overview.png" alt="Overview page: sizes, WAL window, epochs, checkpoints, and the storage & garbage breakdown" width="780" />
 </p>
