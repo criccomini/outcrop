@@ -63,6 +63,7 @@ jobs:
         run: |
           STAGE="outcrop-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir "$STAGE"
+          cp -R docs "$STAGE"/
           if [ "${{ runner.os }}" = "Windows" ]; then
             cp target/release/outcrop.exe LICENSE README.md "$STAGE"/
             7z a "$STAGE.zip" "$STAGE"
