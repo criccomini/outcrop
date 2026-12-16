@@ -7,7 +7,7 @@ object storage, layer by layer.
 
 <p align="center">
   <picture>
-    <source media="(prefers-reduced-motion: reduce)" srcset="docs/lsm.png" />
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/demo-poster.webp" />
     <img src="docs/demo.webp" alt="A one-minute tour of Outcrop, from discovering SlateDB databases and tracing WAL writes to inspecting the LSM tree, compactions, and checkpoint storage" width="880" />
   </picture>
 </p>
@@ -19,16 +19,6 @@ metadata reads, and object listings.
 
 Built against SlateDB **0.18.x**; older or newer manifest formats may not
 decode.
-
-<details>
-<summary><strong>Screenshots</strong></summary>
-<p align="center">
-  <img src="docs/lsm.png" alt="LSM Tree page: levels by size and key-range coverage for a 75 GiB database" width="780" />
-</p>
-<p align="center">
-  <img src="docs/overview.png" alt="Overview page: sizes, WAL window, epochs, checkpoints, and the storage & garbage breakdown" width="780" />
-</p>
-</details>
 
 ## Features
 
@@ -146,3 +136,6 @@ npm run build --prefix web && cargo build --release
 In debug builds the server reads `web/dist` from disk, so after
 `npm run build --prefix web` a running debug server picks up frontend
 changes without a cargo rebuild; release builds embed the assets.
+
+After dashboard changes, [regenerate the README tour](scripts/tour/README.md)
+from the current UI and the saved demo data.
