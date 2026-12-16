@@ -1,48 +1,54 @@
 # Running Outcrop
 
 `outcrop` and `outcrop serve` both start the dashboard and the
-[REST API](api.md) at [http://127.0.0.1:8333](http://127.0.0.1:8333).
-Use `--listen HOST:PORT` to change the address.
+[REST API](api.md) at `http://127.0.0.1:8333`. Use `--listen HOST:PORT`
+to change the listen address.
 
-**Outcrop has no built-in authentication.** Anyone who can reach it can
-see key ranges, checkpoint names, and store paths. Keep it on localhost
-or put it behind a reverse proxy that authenticates users.
+**Outcrop has no built-in authentication.** Although read-only, anyone
+who can reach it can see key ranges, checkpoint names, and store paths.
+Keep it on localhost or put it behind a reverse proxy that handles
+authentication.
 
 ## Connect one store
 
-Use `CLOUD_PROVIDER` and the same
-[provider variables](https://docs.rs/slatedb/0.18.1/slatedb/admin/) as
-`slatedb-cli`. Outcrop names this store `default`.
+Configure a single store with `CLOUD_PROVIDER` and the same
+[provider environment variables](https://docs.rs/slatedb/latest/slatedb/admin/)
+as `slatedb-cli` (an optional `.env` file in the working directory is
+also read). Supported providers are `aws`, `gcp`, `azure`, `local`, and
+`memory`. Outcrop names this store `default`.
 
-For local data, set `LOCAL_PATH` to the absolute path of an existing
-database directory or a parent directory containing several databases.
-The [demo](demo.md) can create a local store for you.
+By default, discovery starts at the store root. Repeat `--root` to scan
+only specific prefixes.
 
 ```sh
+# Amazon S3 (or S3-compatible store with AWS_ENDPOINT)
+CLOUD_PROVIDER=aws AWS_BUCKET=my-bucket AWS_REGION=us-east-1 \
+  outcrop serve --root dbs/ --root teams/
+
+# Google Cloud Storage (uses GOOGLE_SERVICE_ACCOUNT or ADC)
+CLOUD_PROVIDER=gcp GOOGLE_BUCKET=my-bucket outcrop
+
+# Azure Blob Storage
+CLOUD_PROVIDER=azure AZURE_STORAGE_ACCOUNT_NAME=myaccount \
+  AZURE_CONTAINER_NAME=my-container outcrop
+
+# Local filesystem (existing database dir or a parent dir of databases)
 CLOUD_PROVIDER=local LOCAL_PATH=/data/store outcrop
 ```
 
-For S3, use credentials with list and read access. By default, discovery
-starts at the bucket root. Repeat `--root` to scan just the prefixes you
-care about.
-
-```sh
-CLOUD_PROVIDER=aws AWS_BUCKET=my-bucket AWS_REGION=us-east-1 \
-  outcrop serve --root dbs/ --root teams/
-```
+Cloud credentials only need list and read permissions. For `local`,
+`LOCAL_PATH` must point to an existing directory (an absolute path
+avoids depending on the working directory). The [demo](demo.md) can
+create a local store for you.
 
 ## Connect multiple stores
 
-Save one `[[stores]]` entry per store in `stores.toml`. Give each a unique
-name using ASCII letters, digits, hyphens, or underscores. Supported providers
-are `local`, `memory`, `aws`, `azure`, and `gcp`.
+Use a TOML file with one `[[stores]]` entry per store. Give each store a
+unique `name` using ASCII letters, digits, hyphens, or underscores
+(`[A-Za-z0-9_-]+`; `:` separates store and path in DB IDs). Supported
+`provider` values are `aws`, `gcp`, `azure`, `local`, and `memory`.
 
 ```toml
-[[stores]]
-name = "local"
-provider = "local"
-local_path = "/data/store"
-
 [[stores]]
 name = "prod"
 provider = "aws"
@@ -51,50 +57,65 @@ aws_region = "us-east-1"
 aws_access_key_id = "${PROD_AWS_KEY_ID}"
 aws_secret_access_key = "${PROD_AWS_SECRET}"
 roots = ["dbs/"]
+
+[[stores]]
+name = "local"
+provider = "local"
+local_path = "/data/store"
 ```
 
-Use lowercase environment variable names for provider settings. Omitted
-settings fall back to the process environment. A `${VAR}` reference lets
-each store use different credentials. Set every referenced variable before
-starting Outcrop or startup will fail.
+Provider settings use the documented env-var names lowercased. Values
+may interpolate ambient environment variables with `${VAR}` so multiple
+stores of the same provider can use different credentials without
+putting secrets in the file; startup fails if a referenced variable is
+unset. Omitted keys fall back to the process environment (`--config`
+does not load `.env`, keeping stores isolated).
 
 ```sh
 outcrop serve --config stores.toml
 ```
 
-With `--config`, set `roots` per store and omit `--root`. A store without
-`roots` scans from its root.
+With `--config`, configure `roots` per store and omit `--root`. A store
+without `roots` scans from its root.
 
-## Control discovery
+## Discovery and caching
 
-Outcrop looks for `manifest/<number>.manifest` under each prefix. Once
-it finds a database, it stops descending into that directory. To find a
-database nested inside another, add its prefix as a separate scan root.
+Outcrop discovers a SlateDB database wherever a prefix has a `manifest/`
+directory containing numbered `<id>.manifest` objects. Once it detects a
+database, it stops descending into that prefix. To discover a database
+nested inside another, add its prefix as a separate scan root.
 
-| Serve option | Default | What it controls |
+| Flag | Default | What it controls |
 | --- | --- | --- |
-| `--scan-depth` | 4 | Directory levels below each scan root |
-| `--scan-ttl-secs` | 60 | Seconds before a request triggers a background rescan |
-| `--cache-ttl-secs` | 5 | Seconds viewers share cached reads of the latest manifest, listings, and compactor state |
+| `--scan-depth` | `4` | Directory levels below each scan root |
+| `--scan-ttl-secs` | `60` | Seconds discovery results are cached before a request triggers a background rescan |
+| `--cache-ttl-secs` | `5` | Seconds viewers share cached per-DB reads (latest manifest, listings, compactor state) |
 
-Outcrop scans up to eight roots at once, with a limit of 2,000 prefixes
-and two minutes per root. If a database is missing from a large bucket,
-try a more specific root. For a shallow clone, include its parents in
-discovery on the same store so Outcrop can inspect and search inherited SSTs.
+Discovery runs on startup and scans up to 8 roots concurrently, capped
+at 2,000 prefixes and 2 minutes per root. If a database is missing from
+a large bucket, use a more specific scan root.
 
-Known databases stay available during a rescan. If a root fails, Outcrop
-keeps its last known databases and reports the failure in
-[Prometheus metrics](api.md#health-and-metrics).
+Known databases stay available while a rescan runs; requests for an
+unknown ID wait for a due scan before returning 404. If a root fails,
+Outcrop keeps that root's last known databases and sets
+`outcrop_scan_up` to `0` in [Prometheus metrics](api.md#health-and-metrics).
+
+For a shallow clone, include its parent databases in discovery on the
+same store so Outcrop can inspect and search inherited SSTs.
 
 ## Open a database
 
-The dashboard opens a single database directly. If it finds several,
-select one from the fleet or open `/db/{store}/{path}`. Fleet links add
-`?overview` when the path is empty or ends in a dashboard route.
+When only one database is discovered across all stores, `/` redirects
+straight to it. Otherwise, pick one from the fleet page or navigate to
+`/db/{store}/{path}`. Store listings at `/db/{store}` always show the
+list for that store.
+
+Fleet links append `?overview` when a database sits at the store root or
+its path ends in a dashboard route name:
 
 | Dashboard URL | Opens |
 | --- | --- |
-| `/db/default` | All databases in the default store |
+| `/db/default` | All databases in the `default` store |
 | `/db/default?overview` | The database at the store root |
 | `/db/default/teams/a/demo` | The database at `teams/a/demo` |
 | `/db/default/teams/wal?overview` | The database at `teams/wal` |
@@ -102,19 +123,23 @@ select one from the fleet or open `/db/{store}/{path}`. Fleet links add
 
 ## Run the UI and API separately
 
-Start the API with access to the store. It also serves `/metrics`.
-In `--api-only` mode, CORS allows all origins by default. Repeat
-`--cors-allow-origin` to allow specific UI origins.
+Start an API-only server where object-store credentials live. It serves
+`/api/*` and `/metrics` (non-API paths return JSON 404). In `--api-only`
+mode, CORS defaults to `*` so a separate UI instance works immediately;
+repeat `--cors-allow-origin` to restrict origins (also accepted in
+default mode).
 
 ```sh
-CLOUD_PROVIDER=local LOCAL_PATH=/data/store outcrop serve --api-only \
-  --cors-allow-origin http://127.0.0.1:8334
+outcrop serve --config stores.toml --api-only \
+  --cors-allow-origin https://outcrop.example.com
 ```
 
-In another terminal, start the UI on port 8334. It needs no store
-credentials. The browser calls `--api-url` directly, so use an address the
-browser can reach.
+Start a UI-only server wherever you want to host the SPA. It needs no
+object-store config or credentials and injects `--api-url` into
+`index.html`; the browser calls that API URL directly, so it must be
+reachable from the browser.
 
 ```sh
-outcrop serve --ui-only --listen 127.0.0.1:8334 --api-url http://127.0.0.1:8333
+outcrop serve --ui-only --listen 127.0.0.1:8334 \
+  --api-url https://outcrop-api.example.com
 ```

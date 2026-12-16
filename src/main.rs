@@ -69,7 +69,7 @@ enum Command {
 #[derive(clap::Args, Debug)]
 struct ServeArgs {
     /// TOML file describing multiple object stores and their scan roots
-    /// (see README); without it, the single ambient-env store is scanned
+    /// (see docs/running.md); without it, the single ambient-env store is scanned
     #[arg(short, long, conflicts_with = "root")]
     config: Option<String>,
 

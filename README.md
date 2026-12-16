@@ -61,48 +61,61 @@ from source (see Development).
 
 ## Running
 
-Point Outcrop at a local directory, then open
-[http://127.0.0.1:8333](http://127.0.0.1:8333). Outcrop discovers SlateDB
-databases automatically.
+Point Outcrop at an object store using `CLOUD_PROVIDER` (`aws`, `gcp`,
+`azure`, `local`, or `memory`, configured with the same env vars as
+`slatedb-cli`), or pass `--config` for multiple stores. Outcrop
+auto-discovers SlateDB databases and serves the dashboard at
+`http://127.0.0.1:8333`.
 
 ```sh
+# Single store via env vars (S3, GCS, Azure, local, or memory)
+CLOUD_PROVIDER=aws AWS_BUCKET=my-bucket AWS_REGION=us-east-1 outcrop
 CLOUD_PROVIDER=local LOCAL_PATH=/path/to/store outcrop
+
+# Multiple stores via TOML config
+outcrop serve --config stores.toml
 ```
 
 **Outcrop has no built-in authentication.** Keep it on localhost or put
 it behind a reverse proxy that requires sign-in.
 
-[Cloud storage, `--config`, and discovery](docs/running.md) ·
-[All guides](docs/README.md)
+See [Running Outcrop](docs/running.md) for cloud providers,
+`stores.toml`, discovery/caching flags, and `--api-only`/`--ui-only`
+split deployments (or browse [all docs](docs/README.md)).
 
 ## REST API
 
-List discovered databases and their IDs.
+Everything the UI shows is backed by a read-only JSON API under
+`/api/dbs/{store}:{path}/…`, with Prometheus metrics at `/metrics` and
+an OpenAPI 3.1 spec at `/api/openapi.json` (interactive reference at
+`/api/docs`, or run `outcrop openapi` offline).
 
 ```sh
 curl -fsS http://127.0.0.1:8333/api/dbs
+curl -fsS http://127.0.0.1:8333/api/dbs/default:demo-db-1/overview
 ```
 
-See the [API guide](docs/api.md) for example queries, or open the
-[interactive reference](http://127.0.0.1:8333/api/docs). Run
-`outcrop openapi` to print the spec offline.
+See the [REST API guide](docs/api.md) for ID encoding, endpoints,
+pagination, and client upgrade notes.
 
 ## Demo
 
-Start the demo writer. It updates three local databases until Ctrl-C.
+Seed three local demo databases under `./demo-data` and simulate live
+traffic (puts, deletes, compaction, GC, and checkpoints) until Ctrl-C:
 
 ```sh
 outcrop traffic
 ```
 
-In another terminal, start the read-only dashboard from the same directory.
+In another terminal from the same directory, start the dashboard and
+open `http://127.0.0.1:8333`:
 
 ```sh
 CLOUD_PROVIDER=local LOCAL_PATH="$PWD/demo-data" outcrop
 ```
 
-[Watch the demo](http://127.0.0.1:8333) ·
-[Tune traffic and explore incremental compaction](docs/demo.md)
+See the [demo guide](docs/demo.md) for traffic options, bulk seeding
+(`--target-size`), incremental compaction, and running from source.
 
 ## Development
 
